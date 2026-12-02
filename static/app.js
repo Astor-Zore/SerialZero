@@ -790,7 +790,7 @@ function flushOutput() { updateTimer = null; if (pendingMessages.length === 0) r
 function applyFontSettings(font, size) { const output = document.getElementById('output'); const fullFont = getFullFontStack(font); output.style.fontFamily = fullFont; output.style.fontSize = size + 'px'; document.documentElement.style.setProperty('--log-font-size', `${size}px`); document.documentElement.style.setProperty('--gutter-font-size', `${Math.max(10, size - 1)}px`); const highlightInput = document.getElementById('highlight-input'); if(highlightInput) { highlightInput.style.fontFamily = fullFont; highlightInput.style.fontSize = `${size}px`; } const mainFilterOutput = document.getElementById('filter-output'); if(mainFilterOutput) { mainFilterOutput.style.fontFamily = fullFont; mainFilterOutput.style.fontSize = size + 'px'; } Object.keys(logTabs).forEach(tabId => { const logOutput = document.getElementById(`${tabId}_output`); const logFilterOutput = document.getElementById(`${tabId}_filter_output`); if(logOutput) { logOutput.style.fontFamily = fullFont; logOutput.style.fontSize = `var(--log-font-size)`; } if(logFilterOutput) { logFilterOutput.style.fontFamily = fullFont; logFilterOutput.style.fontSize = size + 'px'; } }); if (term) { term.options.fontFamily = fullFont; term.options.fontSize = parseInt(size); setTimeout(() => { if(term && fitAddon) fitAddon.fit(); }, 50); } if (timeGutter) timeGutter.syncFont(); }
 function updatePortInfo(port, baud) { sbUpdatePort(port, baud); document.getElementById('port-info').textContent = `${port} | ${baud}`; }
 function loadConfig() { fetch('/getconfig', { method: 'POST' }).then(r => r.json()).then(data => { updateConfig(data.config, true); updateConnectionStatus(data.connected); updateMode(data.mode); const configShell = (data.config && data.config.UI) ? data.config.UI.Shell : true; setShellEnabled(configShell, false); requestAnimationFrame(() => { requestAnimationFrame(() => { fetch('/ready', { method: 'POST' }); }); }); }).catch(err => { console.error('Config load failed:', err); shellEnabled = false; syncShellUI(false); fetch('/ready', { method: 'POST' }); }); }
-function updateConfig(config, isInitial = false) { if (!config) return; if (config.Serial) { document.getElementById('port-input').value = config.Serial.Port || 'COM1'; document.getElementById('baud-input').value = config.Serial.Baud || 9600; document.getElementById('databits-select').value = config.Serial.Databits || 8; document.getElementById('stopbits-select').value = config.Serial.Stopbits || 1; document.getElementById('parity-select').value = config.Serial.Parity || 'N'; updatePortInfo(config.Serial.Port, config.Serial.Baud); } if (config.UI) { document.getElementById('font-input').value = config.UI.Font || 'Consolas, monospace'; document.getElementById('fontsize-input').value = config.UI.FontSize || 14; document.getElementById('scrollback-input').value = config.UI.Scrollback || 100000; applyFontSettings(config.UI.Font, config.UI.FontSize); updateTimestampStatus(config.UI.Timestamp !== undefined ? config.UI.Timestamp : true); if (!isInitial && !userActionLock) updateShellStatus(config.UI.Shell !== undefined ? config.UI.Shell : true); } if (config.Highlight && config.Highlight.Groups) { const groups = Array.isArray(config.Highlight.Groups) ? config.Highlight.Groups : ["error:#ff0000", "warn:#ffa500"]; document.getElementById('highlight-input').value = groups.join('\n'); updateHighlightRules(groups); renderHighlightPreviewStrip(); } if (config.Theme) { const name = config.Theme.Name || "Default"; document.getElementById('theme-preset-select').value = name; if (name === "Custom") { document.getElementById('custom-theme-area').style.display = 'flex'; document.getElementById('theme-bg').value = config.Theme.Background || '#1e1e1e'; document.getElementById('theme-fg').value = config.Theme.Foreground || '#cccccc'; document.getElementById('theme-cursor').value = config.Theme.Cursor || '#ffffff'; applyTheme(config.Theme); } else { document.getElementById('custom-theme-area').style.display = 'none'; applyTheme(themePresets[name]); } }  qcLoad(config);}
+function updateConfig(config, isInitial = false) { if (!config) return; if (config.Serial) { document.getElementById('port-input').value = config.Serial.Port || 'COM1'; document.getElementById('baud-input').value = config.Serial.Baud || 9600; document.getElementById('databits-select').value = config.Serial.Databits || 8; document.getElementById('stopbits-select').value = config.Serial.Stopbits || 1; document.getElementById('parity-select').value = config.Serial.Parity || 'N'; updatePortInfo(config.Serial.Port, config.Serial.Baud); } if (config.UI) { document.getElementById('font-input').value = config.UI.Font || 'Consolas, monospace'; document.getElementById('fontsize-input').value = config.UI.FontSize || 14; document.getElementById('scrollback-input').value = config.UI.Scrollback || 100000; applyFontSettings(config.UI.Font, config.UI.FontSize); updateTimestampStatus(config.UI.Timestamp !== undefined ? config.UI.Timestamp : true); if (!isInitial && !userActionLock) updateShellStatus(config.UI.Shell !== undefined ? config.UI.Shell : true); } if (config.Highlight && config.Highlight.Groups) { const groups = Array.isArray(config.Highlight.Groups) ? config.Highlight.Groups : ["error:#ff0000", "warn:#ffa500"]; document.getElementById('highlight-input').value = groups.join('\n'); updateHighlightRules(groups); renderHighlightPreviewStrip(); } if (config.Theme) { const name = config.Theme.Name || "Default"; document.getElementById('theme-preset-select').value = name; if (name === "Custom") { document.getElementById('custom-theme-area').style.display = 'flex'; document.getElementById('theme-bg').value = config.Theme.Background || '#1e1e1e'; document.getElementById('theme-fg').value = config.Theme.Foreground || '#cccccc'; document.getElementById('theme-cursor').value = config.Theme.Cursor || '#ffffff'; applyTheme(config.Theme); } else { document.getElementById('custom-theme-area').style.display = 'none'; applyTheme(themePresets[name]); } }  qcLoad(config); aiAgentInit(config);}
 function addConfigChangeListeners() { ['port-input', 'baud-input', 'databits-select', 'stopbits-select', 'parity-select', 'font-input', 'fontsize-input', 'highlight-input', 'scrollback-input'].forEach(id => { document.getElementById(id).addEventListener('change', saveConfigSilently); }); document.getElementById('port-input').addEventListener('input', function() { updatePortInfo(this.value, document.getElementById('baud-input').value); }); document.getElementById('port-input').addEventListener('change', function() { updatePortInfo(this.value, document.getElementById('baud-input').value); confirmIfConnected('port', this.value); }); document.getElementById('baud-input').addEventListener('change', function() { updatePortInfo(document.getElementById('port-input').value, this.value); confirmIfConnected('baud', this.value); }); document.getElementById('databits-select').addEventListener('change', function() { confirmIfConnected('data bits', this.value); }); document.getElementById('stopbits-select').addEventListener('change', function() { confirmIfConnected('stop bits', this.value); }); document.getElementById('parity-select').addEventListener('change', function() { confirmIfConnected('parity', this.value); }); document.getElementById('font-input').addEventListener('change', function() { applyFontSettings(this.value, document.getElementById('fontsize-input').value); }); document.getElementById('fontsize-input').addEventListener('change', function() { applyFontSettings(document.getElementById('font-input').value, this.value); }); document.getElementById('scrollback-input').addEventListener('change', function() { if (shellEnabled && term) { setShellEnabled(false, false); setTimeout(() => setShellEnabled(true, false), 100); } }); document.getElementById('highlight-input').addEventListener('change', function() { updateHighlightRules(this.value.split('\n').map(l => l.trim()).filter(l => l)); if(isFilterEnabled) runFullFilter(); }); }
 // Changing serial params while connected doesn't take effect until
 // reconnect - say so instead of failing silently.
@@ -1014,6 +1014,7 @@ function paletteCommands() {
         { label: 'Mode: hex', run: () => setMode('hex') },
         { label: 'Save config', run: saveConfig },
         { label: 'Manage quick commands', run: qcManage },
+        { label: 'AI & Agent: API access', run: aiAgentModal },
     ];
     quickCommands.forEach((qc, i) => cmds.push({ label: `QC: ${qc.name || qc.data}`, run: () => qcSend(i) }));
     return cmds;
@@ -1160,7 +1161,7 @@ function updateTimestampStatus(enabled) { timestampEnabled = enabled; document.g
 function updateShellStatus(enabled) { shellEnabled = enabled; document.getElementById('shell-on').checked = enabled; document.getElementById('shell-off').checked = !enabled; }
 function showPortSelection(ports) { const modalBody = document.getElementById('modal-body'); if (ports.length === 0) { modalBody.innerHTML = `<p>No available ports.</p>`; return; } modalBody.innerHTML = `<h3>Select Port</h3><div class="port-list"></div>`; const list = modalBody.querySelector('.port-list'); ports.forEach(port => { const btn = document.createElement('button'); btn.className = 'tool-btn'; btn.style.margin = '5px'; btn.textContent = port; btn.onclick = () => { document.getElementById('port-input').value = port; updatePortInfo(port, document.getElementById('baud-input').value); saveConfigSilently(); closeModal(); }; list.appendChild(btn); }); }
 function showPortSelectionError(msg) { document.getElementById('modal-body').innerHTML = `<p style="color:red;">Error: ${msg}</p>`; }
-function closeModal() { document.getElementById('modal').style.display = 'none'; const mc = document.getElementById('modal-content'); if (mc) mc.classList.remove('wide'); }
+function closeModal() { document.getElementById('modal').style.display = 'none'; const mc = document.getElementById('modal-content'); if (mc) mc.classList.remove('wide', 'ai-modal'); }
 
 async function showExportDialog(content, defaultName) {
     // content === null means: export the backend session log file (zero-copy).
@@ -1419,3 +1420,85 @@ class LogFileView {
     }
 }
 
+
+// ================= AI / AGENT REST API =================
+// Modal dialog (via command palette: "AI & Agent") exposing the agent API
+// key and usage hints. The key is masked on screen and only revealed via
+// clipboard to defeat shoulder-surfing.
+
+let aiApiKey = '';
+
+function aiAgentInit(config) {
+    aiApiKey = (config && config.APIKey) ? config.APIKey : '';
+}
+
+function aiAgentModal() {
+    const body = document.getElementById('modal-body');
+    const port = window.location.port;
+    const masked = aiApiKey ? aiApiKey.slice(0, 4) + '…' + aiApiKey.slice(-4) : '—';
+    const curlCmd = `curl -H "Authorization: Bearer ${aiApiKey}" localhost:${port}/api/status`;
+    // URL must come BEFORE --header: --header is variadic and would swallow the URL.
+    const mcpCmd = `claude mcp add --transport http serialzero http://localhost:${port}/mcp --header "Authorization: Bearer ${aiApiKey}"`;
+    body.innerHTML = `
+        <h3>AI &amp; Agent API</h3>
+        <div class="ai-form">
+            <div class="ai-row ai-row-head"><span class="sb-dot ok"></span><span class="ai-label">REST API live on <code>localhost:${port}/api</code></span></div>
+            <div class="ai-row">
+                <span class="ai-label">API key</span>
+                <code id="ai-key" class="ai-key">${masked}</code>
+                <button class="tool-btn" id="ai-copy-btn">Copy key</button>
+                <button class="tool-btn" id="ai-rotate-btn">Rotate</button>
+            </div>
+            <div class="ai-row ai-row-cmd">
+                <span class="ai-label">Try it</span>
+                <button class="tool-btn" id="ai-curl-copy-btn">Copy curl</button>
+                <code class="ai-code">${curlCmd}</code>
+            </div>
+            <div class="ai-row ai-row-cmd">
+                <span class="ai-label">Claude Code</span>
+                <button class="tool-btn" id="ai-mcp-copy-btn">Copy</button>
+                <code class="ai-code">${mcpCmd}</code>
+            </div>
+            <div class="ai-docs">
+                <div class="ai-docs-title">Try saying (to your AI)</div>
+                <div class="ai-say">“看看串口设备现在在输出什么”</div>
+                <div class="ai-say">“发 uptime 给设备，告诉我它回了什么”</div>
+                <div class="ai-say">“监控串口，出现 error 就告诉我”</div>
+            </div>
+            <div class="ai-docs">
+                <div class="ai-docs-title">Endpoints</div>
+                <table class="ai-table">
+                    <tr><td><code>GET /api/status</code></td><td>connection state, current sequence watermark</td></tr>
+                    <tr><td><code>GET /api/data?since=N</code></td><td>incremental entries — poll with <code>next</code> from the previous response</td></tr>
+                    <tr><td><code>POST /api/send</code></td><td><code>{"data":"...", "suffix":"\\n"}</code> — send to device</td></tr>
+                    <tr><td><code>GET /api/scan</code></td><td>list available COM ports</td></tr>
+                </table>
+                <div class="ai-note">Every request needs the header <code>Authorization: Bearer &lt;key&gt;</code>. Data entries carry a monotonic <code>seq</code>; if <code>truncated</code> is true, reset your view instead of concatenating.</div>
+            </div>
+            <div class="qc-form-actions"><button class="tool-btn" id="ai-close-btn">Close</button></div>
+        </div>`;
+    document.getElementById('modal').style.display = 'block';
+    document.querySelector('.modal-content').classList.add('ai-modal');
+
+    const copy = (text, what) => {
+        navigator.clipboard.writeText(text).then(() => toast(what + ' copied to clipboard', 'ok'))
+            .catch(() => toast('Clipboard unavailable', 'error'));
+    };
+    document.getElementById('ai-copy-btn').onclick = () => { if (aiApiKey) copy(aiApiKey, 'API key'); };
+    document.getElementById('ai-key').onclick = () => { if (aiApiKey) copy(aiApiKey, 'API key'); };
+    document.getElementById('ai-curl-copy-btn').onclick = () => copy(curlCmd, 'curl command');
+    document.getElementById('ai-mcp-copy-btn').onclick = () => copy(mcpCmd, 'MCP install command');
+    document.getElementById('ai-close-btn').onclick = closeModal;
+    document.getElementById('ai-rotate-btn').onclick = () => {
+        if (!confirm('Generate a new API key? The old key stops working immediately (connected agents get 401).')) return;
+        fetch('/rotateapikey', { method: 'POST' })
+            .then(r => r.json())
+            .then(d => {
+                if (d.api_key) {
+                    aiApiKey = d.api_key;
+                    document.getElementById('ai-key').textContent = aiApiKey.slice(0, 4) + '…' + aiApiKey.slice(-4);
+                    toast('New API key generated — old one revoked', 'ok');
+                } else toast('Failed: ' + (d.error || 'unknown'), 'error');
+            }).catch(() => toast('Rotate failed', 'error'));
+    };
+}

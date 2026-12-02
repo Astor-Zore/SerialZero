@@ -1,0 +1,168 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="560" viewBox="0 0 820 560" font-family="Segoe UI, sans-serif">
+  <!-- ======== background ======== -->
+  <rect width="820" height="560" fill="#1a1b23"/>
+
+  <!-- ================ MAIN WINDOW ================ -->
+  <g>
+    <!-- window shadow + frame -->
+    <rect x="18" y="18" width="540" height="470" rx="10" fill="#282a36" stroke="#191a21" stroke-width="1"/>
+
+    <!-- titlebar -->
+    <rect x="18" y="18" width="540" height="34" rx="10" fill="#21222c"/>
+    <rect x="18" y="42" width="540" height="10" fill="#21222c"/>
+    <text x="42" y="40" fill="#6272a4" font-size="12">☰</text>
+    <text x="62" y="40" fill="#f8f8f2" font-size="12" font-weight="600">SerialZero</text>
+    <text x="160" y="40" fill="#50fa7b" font-size="9">● Connected</text>
+    <text x="248" y="40" fill="#6272a4" font-size="9">COM58 | 115200</text>
+    <!-- titlebar buttons -->
+    <rect x="470" y="26" width="24" height="16" rx="3" fill="none"/>
+    <text x="482" y="38" text-anchor="middle" fill="#6272a4" font-size="9">−</text>
+    <rect x="498" y="26" width="24" height="16" rx="3" fill="none"/>
+    <text x="510" y="38" text-anchor="middle" fill="#6272a4" font-size="9">□</text>
+    <rect x="526" y="26" width="24" height="16" rx="3" fill="#ff5555"/>
+    <text x="538" y="38" text-anchor="middle" fill="#282a36" font-size="9" font-weight="700">✕</text>
+
+    <!-- quick command chips -->
+    <rect x="18" y="52" width="540" height="30" fill="#21222c"/>
+    <g font-size="9.5">
+      <rect x="30" y="58" width="52" height="17" rx="8.5" fill="#191a21" stroke="#50fa7b" stroke-width="0.8"/>
+      <text x="56" y="70" text-anchor="middle" fill="#50fa7b">cpu usage</text>
+      <rect x="88" y="58" width="56" height="17" rx="8.5" fill="#191a21" stroke="#6272a4" stroke-width="0.8"/>
+      <text x="116" y="70" text-anchor="middle" fill="#bd93f9">cpu thread</text>
+      <rect x="150" y="58" width="62" height="17" rx="8.5" fill="#191a21" stroke="#6272a4" stroke-width="0.8"/>
+      <text x="181" y="70" text-anchor="middle" fill="#f1fa8c">prompt_tip</text>
+      <rect x="218" y="58" width="14" height="17" rx="8.5" fill="#191a21" stroke="#6272a4" stroke-width="0.8"/>
+      <text x="225" y="70" text-anchor="middle" fill="#6272a4">＋</text>
+      <rect x="238" y="58" width="14" height="17" rx="8.5" fill="#191a21" stroke="#6272a4" stroke-width="0.8"/>
+      <text x="245" y="70" text-anchor="middle" fill="#6272a4">⚙</text>
+    </g>
+
+    <!-- terminal area -->
+    <rect x="18" y="82" width="540" height="370" fill="#282a36"/>
+    <g font-family="Cascadia Code, Consolas, monospace" font-size="10">
+      <!-- timestamp gutter -->
+      <g fill="#6272a4" font-size="8">
+        <text x="34" y="106">10:59:56</text>
+        <text x="34" y="122">10:59:56</text>
+        <text x="34" y="138"></text>
+        <text x="34" y="170">11:02:06</text>
+        <text x="34" y="186">11:02:08</text>
+        <text x="34" y="218">11:02:21</text>
+        <text x="34" y="234">11:02:23</text>
+        <text x="34" y="266">11:03:08</text>
+        <text x="34" y="298">11:04:06</text>
+      </g>
+      <!-- terminal content -->
+      <text x="100" y="106" fill="#8be9fd">&lt;inf&gt;</text>
+      <text x="130" y="106" fill="#f8f8f2">[BT_TX_WQ] user_log: BT sleep</text>
+      <text x="100" y="122" fill="#8be9fd">&lt;inf&gt;</text>
+      <text x="130" y="122" fill="#f8f8f2">[sysworkq] slab_tracker: total 2MB</text>
+      <text x="100" y="138" fill="#50fa7b">clover:~$</text>
+      <text x="180" y="138" fill="#f8f8f2">uptime</text>
+      <text x="100" y="154" fill="#f8f8f2">up 2 days, load 0.12 0.10 0.09</text>
+      <text x="100" y="170" fill="#8be9fd">&lt;inf&gt;</text>
+      <text x="130" y="170" fill="#f8f8f2">[sysworkq] slab_tracker: total 2MB</text>
+      <text x="100" y="186" fill="#8be9fd">&lt;inf&gt;</text>
+      <text x="130" y="186" fill="#f8f8f2">[battery] 100% 4.48V 27.7C</text>
+      <text x="100" y="218" fill="#8be9fd">&lt;inf&gt;</text>
+      <text x="130" y="218" fill="#f8f8f2">[BT_TX_WQ] user_log: adv report</text>
+      <text x="100" y="234" fill="#ff79c6">&lt;wrn&gt;</text>
+      <text x="130" y="234" fill="#f8f8f2">[kwork] queue depth 64</text>
+      <text x="100" y="266" fill="#ff5555" font-weight="600">&lt;err&gt;</text>
+      <text x="130" y="266" fill="#ff5555">[BT] link timeout</text>
+      <text x="100" y="298" fill="#8be9fd">&lt;inf&gt;</text>
+      <text x="130" y="298" fill="#f8f8f2">[sysworkq] heartbeat ok</text>
+      <text x="100" y="330" fill="#50fa7b">clover:~$</text>
+      <rect x="182" y="322" width="7" height="12" fill="#f8f8f2"/>
+    </g>
+
+    <!-- status bar -->
+    <rect x="18" y="452" width="540" height="26" fill="#21222c"/>
+    <rect x="30" y="460" width="40" height="12" rx="6" fill="#191a21" stroke="#bd93f9" stroke-width="0.6"/>
+    <text x="50" y="470" text-anchor="middle" fill="#bd93f7" font-size="8">SHELL</text>
+    <circle cx="88" cy="466" r="3.5" fill="#50fa7b"/>
+    <text x="100" y="470" fill="#6272a4" font-size="8.5">COM58</text>
+    <text x="330" y="470" text-anchor="middle" fill="#6272a4" font-size="8">Ctrl+K commands · F2 connect · Ctrl+1..9 quick</text>
+  </g>
+
+  <!-- ================ AI & AGENT MODAL ================ -->
+  <g>
+    <!-- dim overlay over main window -->
+    <rect x="18" y="18" width="540" height="470" rx="10" fill="#141418" opacity="0.55"/>
+
+    <!-- modal panel -->
+    <rect x="86" y="150" width="640" height="330" rx="8" fill="#282a36" stroke="#44475a" stroke-width="1"/>
+    <rect x="86" y="150" width="640" height="34" rx="8" fill="#21222c"/>
+    <text x="106" y="173" fill="#f8f8f2" font-size="13" font-weight="600">AI &amp; Agent API</text>
+    <text x="706" y="173" text-anchor="middle" fill="#6272a4" font-size="14">✕</text>
+
+    <!-- live row -->
+    <circle cx="110" cy="206" r="4" fill="#50fa7b"/>
+    <text x="122" y="210" fill="#f8f8f2" font-size="10">REST API live on</text>
+    <text x="200" y="210" fill="#bd93f9" font-family="Consolas, monospace" font-size="10">localhost:8080/api</text>
+
+    <!-- key row -->
+    <text x="110" y="236" fill="#6272a4" font-size="10">API key</text>
+    <rect x="160" y="224" width="150" height="18" rx="4" fill="#191a21" stroke="#44475a" stroke-width="0.6"/>
+    <text x="235" y="237" text-anchor="middle" fill="#f8f8f2" font-family="Consolas, monospace" font-size="9">cb64…acc0</text>
+    <rect x="320" y="224" width="54" height="18" rx="4" fill="none" stroke="#6272a4" stroke-width="0.8"/>
+    <text x="347" y="237" text-anchor="middle" fill="#f8f8f2" font-size="8.5">Copy key</text>
+    <rect x="380" y="224" width="50" height="18" rx="4" fill="none" stroke="#6272a4" stroke-width="0.8"/>
+    <text x="405" y="237" text-anchor="middle" fill="#f8f8f2" font-size="8.5">Rotate</text>
+
+    <!-- curl row -->
+    <text x="110" y="266" fill="#6272a4" font-size="10">Try it</text>
+    <rect x="160" y="254" width="58" height="18" rx="4" fill="none" stroke="#6272a4" stroke-width="0.8"/>
+    <text x="189" y="267" text-anchor="middle" fill="#f8f8f2" font-size="8.5">Copy curl</text>
+    <rect x="228" y="254" width="480" height="18" rx="4" fill="#191a21"/>
+    <text x="236" y="267" fill="#50fa7b" font-family="Consolas, monospace" font-size="8.5">curl -H "Authorization: Bearer …" localhost:8080/api/status</text>
+
+    <!-- claude code row -->
+    <text x="110" y="296" fill="#bd93f9" font-size="10" font-weight="600">Claude Code</text>
+    <rect x="188" y="284" width="44" height="18" rx="4" fill="#bd93f9" opacity="0.9"/>
+    <text x="210" y="297" text-anchor="middle" fill="#282a36" font-size="8.5" font-weight="700">Copy</text>
+    <rect x="228" y="284" width="480" height="18" rx="4" fill="#191a21"/>
+    <text x="236" y="297" fill="#50fa7b" font-family="Consolas, monospace" font-size="8.5">claude mcp add --transport http serialzero http://localhost:8080/mcp --header "Auth…"</text>
+
+    <!-- try saying -->
+    <text x="110" y="330" fill="#f8f8f2" font-size="10.5" font-weight="600">Try saying (to your AI)</text>
+    <rect x="110" y="340" width="598" height="20" rx="4" fill="#21222c"/>
+    <rect x="110" y="340" width="3" height="20" fill="#bd93f9"/>
+    <text x="126" y="354" fill="#f8f8f2" font-size="9.5">“看看串口设备现在在输出什么”</text>
+    <rect x="110" y="364" width="598" height="20" rx="4" fill="#21222c"/>
+    <rect x="110" y="364" width="3" height="20" fill="#bd93f9"/>
+    <text x="126" y="378" fill="#f8f8f2" font-size="9.5">“发 uptime 给设备，告诉我它回了什么”</text>
+    <rect x="110" y="388" width="598" height="20" rx="4" fill="#21222c"/>
+    <rect x="110" y="388" width="3" height="20" fill="#bd93f9"/>
+    <text x="126" y="402" fill="#f8f8f2" font-size="9.5">“监控串口，出现 error 就告诉我”</text>
+
+    <!-- endpoints table -->
+    <g font-size="8.5" font-family="Consolas, monospace" fill="#6272a4">
+      <text x="110" y="432" fill="#f8f8f2" font-size="10" font-weight="600" font-family="Segoe UI, sans-serif">Endpoints</text>
+      <text x="110" y="450" fill="#8be9fd">GET /api/status</text>
+      <text x="230" y="450" font-family="Segoe UI, sans-serif">connection state + watermark</text>
+      <text x="110" y="465" fill="#8be9fd">GET /api/data?since=N</text>
+      <text x="230" y="465" font-family="Segoe UI, sans-serif">incremental entries</text>
+      <text x="110" y="480" fill="#8be9fd">POST /api/send</text>
+      <text x="230" y="480" font-family="Segoe UI, sans-serif">send to device</text>
+    </g>
+
+    <rect x="560" y="430" width="60" height="20" rx="4" fill="none" stroke="#6272a4" stroke-width="0.8"/>
+    <text x="590" y="444" text-anchor="middle" fill="#f8f8f2" font-size="9">Close</text>
+  </g>
+
+  <!-- ================ caption arrows ================ -->
+  <!-- Ctrl+K hint -->
+  <rect x="580" y="70" width="216" height="46" rx="8" fill="#21222c" stroke="#bd93f9" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="688" y="89" text-anchor="middle" fill="#f8f8f2" font-size="11" font-weight="600">Ctrl+K → “AI &amp; Agent: API access”</text>
+  <text x="688" y="106" text-anchor="middle" fill="#6272a4" font-size="9">copy the ready-made install command</text>
+  <path d="M 580 93 Q 560 93 556 140" fill="none" stroke="#bd93f9" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <circle cx="556" cy="140" r="3" fill="#bd93f9"/>
+
+  <!-- agent chat hint -->
+  <rect x="580" y="500" width="216" height="42" rx="8" fill="#21222c" stroke="#50fa7b" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="688" y="518" text-anchor="middle" fill="#50fa7b" font-size="10" font-weight="600">then just talk to your AI:</text>
+  <text x="688" y="533" text-anchor="middle" fill="#6272a4" font-size="9">“看看设备在输出什么” → agent reads the port</text>
+  <path d="M 580 521 Q 560 521 548 480" fill="none" stroke="#50fa7b" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <circle cx="548" cy="480" r="3" fill="#50fa7b"/>
+</svg>

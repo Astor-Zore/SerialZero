@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -32,6 +33,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tarm/serial"
 	lua "github.com/yuin/gopher-lua"
 	webview "github.com/webview/webview_go"
@@ -101,6 +103,7 @@ type Config struct {
 	} `toml:"highlight"`
 	Theme Theme `toml:"theme"`
 	QuickCommands []QuickCommand `toml:"quick_commands"`
+	APIKey string `toml:"api_key"` // agent REST API bearer token; generated on first run
 }
 
 // QuickCommand is a user-defined one-click send button (persisted in config).
@@ -135,7 +138,23 @@ type App struct {
 	configFile    string
 	logManager    *LogFileManager
 	sessionLog    *SessionLog
+
+	// ---- Agent REST API state ----
+	apiMu   sync.Mutex // guards rxBuf/rxSeq/rxDropped
+	rxBuf   []ApiEntry // ring buffer of RX/TX entries for agent polling
+	rxSeq   int64      // last assigned sequence number
+	rxDropped int      // entries evicted by ring-buffer wraparound
 }
+
+// ApiEntry is one record in the agent-visible serial activity log.
+type ApiEntry struct {
+	Seq       int64  `json:"seq"`
+	Dir       string `json:"dir"` // "rx" (from device) or "tx" (sent to device)
+	Ts        string `json:"ts"`
+	Data      string `json:"data"`
+}
+
+const apiRingCapacity = 4096
 
 // ================= SESSION LOG (auto disk logging) =================
 
@@ -721,7 +740,7 @@ func main() {
 	}
 	defer os.Remove(runtimeConfigFile)
 
-	app.loadConfig()
+	app.loadConfig(baseConfigFile)
 	go app.runWebServer()
 	go func() {
 		systray.Run(func() {
@@ -959,6 +978,34 @@ func (a *App) runWebServer() {
 	})
 
 	r.GET("/ws", a.handleWebSocket)
+
+	// ---- Agent REST API (bearer-token guarded) ----
+	api := r.Group("/api")
+	api.Use(func(c *gin.Context) {
+		if !a.apiAuth(c) {
+			c.Header("WWW-Authenticate", "Bearer")
+			c.JSON(401, gin.H{"error": "invalid or missing API key (Authorization: Bearer <key> from config.toml)"})
+			c.Abort()
+			return
+		}
+		c.Next()
+	})
+	api.GET("/status", a.handleApiStatus)
+	api.GET("/data", a.handleApiData)
+	api.POST("/send", a.handleApiSend)
+	api.GET("/scan", a.handleApiScan)
+
+	// ---- MCP endpoint (same bearer-token guard) ----
+	mcpHandler := a.mcpHTTPHandler()
+	r.Any("/mcp", func(c *gin.Context) {
+		if !a.apiAuth(c) {
+			c.Header("WWW-Authenticate", "Bearer")
+			c.JSON(401, gin.H{"error": "invalid or missing API key (Authorization: Bearer <key> from config.toml)"})
+			return
+		}
+		mcpHandler.ServeHTTP(c.Writer, c.Request)
+	})
+
 	r.POST("/connect", a.handleConnect)
 	r.POST("/disconnect", a.handleDisconnect)
 	r.POST("/scan", a.handleScan)
@@ -982,6 +1029,7 @@ func (a *App) runWebServer() {
 	r.POST("/readlog", a.handleReadLog)
 	r.POST("/searchlog", a.handleSearchLog)
 	r.POST("/closelog", a.handleCloseLog)
+	r.POST("/rotateapikey", a.handleRotateApiKey)
 
 	a.httpServer = &http.Server{Addr: fmt.Sprintf("127.0.0.1:%d", a.instancePort), Handler: r}
 	go func() {
@@ -1262,8 +1310,191 @@ func (a *App) handleScan(c *gin.Context) {
 			}
 		}
 		sort.Strings(ports)
+		}
+		c.JSON(200, gin.H{"status": "ok", "ports": ports})
+}
+
+// ================= AGENT REST API =================
+//
+// A minimal polling API so external agents (Claude Code, scripts, CI) can
+// drive the serial session without the web UI:
+//
+//   GET  /api/status          connection state + current sequence watermark
+//   GET  /api/data?since=N    incremental entries with seq > N
+//   POST /api/send            {data, suffix?} → writeChan
+//   GET  /api/scan            available ports
+//
+// All /api routes require "Authorization: Bearer <api_key>" from config.toml.
+
+// apiAppend records one RX/TX entry into the ring buffer. O(1); the lock is
+// held only for the append, never across serial reads.
+func (a *App) apiAppend(dir string, data []byte) {
+	a.apiMu.Lock()
+	a.rxSeq++
+	e := ApiEntry{Seq: a.rxSeq, Dir: dir, Ts: time.Now().Format("15:04:05.000"), Data: string(data)}
+	if len(a.rxBuf) >= apiRingCapacity {
+		// Full ring: seq s lives at slice index (s-1)%cap (matches the
+		// fill phase where seq s is appended at index s-1). Overwriting the
+		// oldest entry evicts seq rxSeq-cap+1.
+		a.rxBuf[int((a.rxSeq-1)%apiRingCapacity)] = e
+		a.rxDropped++
+	} else {
+		a.rxBuf = append(a.rxBuf, e)
 	}
-	c.JSON(200, gin.H{"status": "ok", "ports": ports})
+	a.apiMu.Unlock()
+}
+
+// apiEntries returns up to limit entries with seq > since. truncated=true
+// means the caller's since watermark fell off the ring — the caller must
+// reset its local view rather than concatenate.
+func (a *App) apiEntries(since int64, limit int) (entries []ApiEntry, next int64, truncated bool) {
+	a.apiMu.Lock()
+	defer a.apiMu.Unlock()
+	n := len(a.rxBuf)
+	if n == 0 {
+		return nil, a.rxSeq, false
+	}
+	oldest := a.rxBuf[0].Seq
+	if since > 0 && since < oldest-1 {
+		truncated = true
+		since = oldest - 1 // deliver everything we still have
+	}
+	next = since
+	// Ring stores seq s at slice index (s-1)%cap. When full, the oldest
+	// entry has seq rxSeq-n+1 → index (rxSeq-n)%cap.
+	var start int
+	if n == apiRingCapacity {
+		start = int((a.rxSeq - int64(n)) % apiRingCapacity)
+	}
+	for k := 0; k < n; k++ {
+		i := (start + k) % n
+		if a.rxBuf[i].Seq > since {
+			if len(entries) >= limit {
+				break
+			}
+			entries = append(entries, a.rxBuf[i])
+			next = a.rxBuf[i].Seq
+		}
+	}
+	return entries, next + 1, truncated
+}
+
+func (a *App) apiAuth(c *gin.Context) bool {
+	h := c.GetHeader("Authorization")
+	return h == "Bearer "+a.config.APIKey && a.config.APIKey != ""
+}
+
+func (a *App) handleApiStatus(c *gin.Context) {
+	a.mu.Lock()
+	connected, port, baud := a.isConnected, a.config.Serial.Port, a.config.Serial.Baud
+	a.mu.Unlock()
+	a.apiMu.Lock()
+	seq, dropped, cap, n := a.rxSeq, a.rxDropped, apiRingCapacity, len(a.rxBuf)
+	a.apiMu.Unlock()
+	var logFile string
+	if a.sessionLog != nil {
+		logFile = a.sessionLog.path
+	}
+	c.JSON(200, gin.H{
+		"connected": connected, "reconnecting": a.isReconnecting,
+		"port": port, "baud": baud,
+		"rx_seq": seq, "rx_dropped": dropped,
+		"ring_capacity": cap, "ring_size": n,
+		"log_file": logFile,
+	})
+}
+
+func (a *App) handleApiData(c *gin.Context) {
+	since, _ := strconv.ParseInt(c.Query("since"), 10, 64)
+	limit := 500
+	if v, err := strconv.Atoi(c.Query("limit")); err == nil && v > 0 && v <= 5000 {
+		limit = v
+	}
+	entries, next, truncated := a.apiEntries(since, limit)
+	if entries == nil {
+		entries = []ApiEntry{}
+	}
+	c.JSON(200, gin.H{
+		"entries": entries, "next": next, "truncated": truncated,
+		"connected": a.isConnected,
+	})
+}
+
+func (a *App) handleApiSend(c *gin.Context) {
+	var req struct {
+		Data   string `json:"data"`
+		Suffix string `json:"suffix"` // "", "\n", "\r\n"
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(200, gin.H{"ok": false, "error": "invalid JSON body"})
+		return
+	}
+	a.mu.Lock()
+	connected := a.isConnected && a.port != nil
+	a.mu.Unlock()
+	if !connected {
+		c.JSON(200, gin.H{"ok": false, "error": "serial port not connected"})
+		return
+	}
+	// Accept both literal "\n"/"\r\n" strings and real control characters.
+	suffix := strings.NewReplacer(`\n`, "\n", `\r`, "\r").Replace(req.Suffix)
+	payload := []byte(req.Data + suffix)
+	if len(payload) == 0 {
+		c.JSON(200, gin.H{"ok": false, "error": "empty payload"})
+		return
+	}
+	select {
+	case a.writeChan <- payload:
+	default:
+		c.JSON(200, gin.H{"ok": false, "error": "write queue full"})
+		return
+	}
+	a.apiAppend("tx", payload)
+	c.JSON(200, gin.H{"ok": true})
+}
+
+// handleRotateApiKey generates a fresh agent API key. Writes both the live
+// config and the base config.toml so the new key survives restarts (the
+// runtime instance file is temporary in multi-instance mode).
+func (a *App) handleRotateApiKey(c *gin.Context) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		c.JSON(200, gin.H{"error": err.Error()})
+		return
+	}
+	newKey := hex.EncodeToString(b)
+	a.config.APIKey = newKey
+
+	baseConfigFile := filepath.Join(".", "config.toml")
+	var baseCfg Config
+	if _, err := toml.DecodeFile(baseConfigFile, &baseCfg); err != nil {
+		baseCfg = a.config
+	}
+	baseCfg.APIKey = newKey
+	if f, err := os.Create(baseConfigFile); err == nil {
+		toml.NewEncoder(f).Encode(baseCfg)
+		f.Close()
+	} else {
+		c.JSON(200, gin.H{"error": "cannot write config.toml"})
+		return
+	}
+	c.JSON(200, gin.H{"api_key": newKey})
+}
+
+func (a *App) handleApiScan(c *gin.Context) {	var ports []string
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `HARDWARE\DEVICEMAP\SERIALCOMM`, registry.QUERY_VALUE)
+	if err == nil {
+		defer k.Close()
+		names, _ := k.ReadValueNames(0)
+		for _, name := range names {
+			val, _, err := k.GetStringValue(name)
+			if err == nil {
+				ports = append(ports, val)
+			}
+		}
+		sort.Strings(ports)
+	}
+	c.JSON(200, gin.H{"ports": ports})
 }
 
 // ================= SYSTEM FONT ENUMERATION =================
@@ -1620,6 +1851,7 @@ func (a *App) processAndBroadcast(data []byte) {
 	if len(data) == 0 {
 		return
 	}
+	a.apiAppend("rx", data) // agent ring buffer (raw bytes; agents strip ANSI themselves)
 	var msg string
 	if a.config.UI.Shell {
 		msg = string(data)
@@ -1664,7 +1896,7 @@ func (a *App) processAndBroadcast(data []byte) {
 	}
 }
 
-func (a *App) loadConfig() {
+func (a *App) loadConfig(baseConfigFile string) {
 	if _, err := toml.DecodeFile(a.configFile, &a.config); err != nil {
 		a.config.Serial.Port = "COM1"
 		a.config.Serial.Baud = 9600
@@ -1689,6 +1921,28 @@ func (a *App) loadConfig() {
 
 	os.MkdirAll(a.config.Log.Path, 0755)
 	os.MkdirAll("./scripts", 0755)
+
+	// Generate an agent API key on first run (or if blank). Persisted into
+	// the BASE config.toml so it survives restarts and multi-instance runs
+	// (each instance works off a temp copy of this file).
+	if a.config.APIKey == "" {
+		b := make([]byte, 16)
+		if _, err := rand.Read(b); err == nil {
+			a.config.APIKey = hex.EncodeToString(b)
+			// Merge into the base config without clobbering the rest of it:
+			// decode base, set key, re-encode. If base doesn't exist yet,
+			// this also materializes it.
+			var baseCfg Config
+			if _, err := toml.DecodeFile(baseConfigFile, &baseCfg); err != nil {
+				baseCfg = a.config
+			}
+			baseCfg.APIKey = a.config.APIKey
+			if f, err := os.Create(baseConfigFile); err == nil {
+				toml.NewEncoder(f).Encode(baseCfg)
+				f.Close()
+			}
+		}
+	}
 }
 
 // ================= SCRIPT ENGINE IMPLEMENTATION =================
@@ -2461,3 +2715,139 @@ func getFileSize(path string) int64 {
 	return info.Size()
 }
 
+
+// ================= MCP SERVER (agent tool access) =================
+//
+// Exposes the serial session as Model Context Protocol tools so agents
+// (Claude Code, Claude Desktop, Cursor, …) can drive the terminal natively:
+//
+//	serialzero_status   — connection state + sequence watermark
+//	serialzero_read     — incremental data since a sequence number
+//	serialzero_send     — send data to the device
+//	serialzero_scan     — list available COM ports
+//
+// Mounted at /mcp (Streamable HTTP transport) and guarded by the same
+// api_key as the REST API. Register from a terminal:
+//
+//	claude mcp add --transport http serialzero http://localhost:8080/mcp \
+//	  --header "Authorization: Bearer <api_key from config.toml>"
+
+// mcpStatusSnapshot is a snapshot of connection state for tool outputs.
+type mcpStatusSnapshot struct {
+	Connected    bool   `json:"connected"`
+	Reconnecting bool   `json:"reconnecting"`
+	Port         string `json:"port"`
+	Baud         int    `json:"baud"`
+	RxSeq        int64  `json:"rx_seq"`
+	RxDropped    int    `json:"rx_dropped"`
+	LogFile      string `json:"log_file,omitempty"`
+}
+
+func (a *App) mcpStatus() mcpStatusSnapshot {
+	a.mu.Lock()
+	connected, reconnecting := a.isConnected, a.isReconnecting
+	port, baud := a.config.Serial.Port, a.config.Serial.Baud
+	a.mu.Unlock()
+	a.apiMu.Lock()
+	seq, dropped := a.rxSeq, a.rxDropped
+	a.apiMu.Unlock()
+	var logFile string
+	if a.sessionLog != nil {
+		logFile = a.sessionLog.path
+	}
+	return mcpStatusSnapshot{Connected: connected, Reconnecting: reconnecting,
+		Port: port, Baud: baud, RxSeq: seq, RxDropped: dropped, LogFile: logFile}
+}
+
+// mcpNewServer builds the MCP server with our five tools.
+func (a *App) mcpNewServer() *mcp.Server {
+	s := mcp.NewServer(&mcp.Implementation{Name: "serialzero", Title: "SerialZero", Version: "1.0.0"}, nil)
+
+	// ---- serialzero_status ----
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "serialzero_status",
+		Description: "Get the serial connection status: connected state, port, baud rate, receive sequence watermark (rx_seq), and the session log file path. Call this first to learn the current rx_seq before reading data.",
+	}, func(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, mcpStatusSnapshot, error) {
+		return nil, a.mcpStatus(), nil
+	})
+
+	// ---- serialzero_read ----
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "serialzero_read",
+		Description: "Read new serial data incrementally. Pass 'since' = the 'next' value from the previous read (0 on first call). Returns entries with seq/timestamp/direction/data, plus 'next' for the next call. If 'truncated' is true the buffer wrapped and older entries were lost — reset your view, do not concatenate. Raw data may contain ANSI escape codes; strip them when analyzing.",
+	}, func(_ context.Context, _ *mcp.CallToolRequest, in struct {
+		Since int64 `json:"since" jsonschema:"sequence number to continue from; use 0 for the first call"`
+		Limit int   `json:"limit,omitempty" jsonschema:"max entries to return (default 200)"`
+	}) (*mcp.CallToolResult, any, error) {
+		limit := in.Limit
+		if limit <= 0 || limit > 2000 {
+			limit = 200
+		}
+		entries, next, truncated := a.apiEntries(in.Since, limit)
+		return nil, map[string]any{
+			"entries":    entries, "next": next, "truncated": truncated,
+			"connected": a.isConnected,
+		}, nil
+	})
+
+	// ---- serialzero_send ----
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "serialzero_send",
+		Description: "Send data to the serial device (ASCII text). Appends a newline automatically unless append_newline is false. After sending, call serialzero_read to see the device response.",
+	}, func(_ context.Context, _ *mcp.CallToolRequest, in struct {
+		Data            string `json:"data" jsonschema:"text to send to the device"`
+		AppendNewline   *bool `json:"append_newline,omitempty" jsonschema:"append a trailing newline (default true; most shells need it to execute)"`
+	}) (*mcp.CallToolResult, any, error) {
+		a.mu.Lock()
+		connected := a.isConnected && a.port != nil
+		a.mu.Unlock()
+		if !connected {
+			return nil, map[string]any{"ok": false, "error": "serial port not connected"}, nil
+		}
+		payload := in.Data
+		appendNL := in.AppendNewline == nil || *in.AppendNewline // default true
+		if appendNL && !strings.HasSuffix(payload, "\n") {
+			payload += "\n"
+		}
+		if payload == "" {
+			return nil, map[string]any{"ok": false, "error": "empty payload"}, nil
+		}
+		select {
+		case a.writeChan <- []byte(payload):
+		default:
+			return nil, map[string]any{"ok": false, "error": "write queue full"}, nil
+		}
+		a.apiAppend("tx", []byte(payload))
+		return nil, map[string]any{"ok": true, "sent": payload}, nil
+	})
+
+	// ---- serialzero_scan ----
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "serialzero_scan",
+		Description: "List available serial (COM) ports on this machine.",
+	}, func(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+		var ports []string
+		k, err := registry.OpenKey(registry.LOCAL_MACHINE, `HARDWARE\DEVICEMAP\SERIALCOMM`, registry.QUERY_VALUE)
+		if err == nil {
+			defer k.Close()
+			names, _ := k.ReadValueNames(0)
+			for _, name := range names {
+				val, _, err := k.GetStringValue(name)
+				if err == nil {
+					ports = append(ports, val)
+				}
+			}
+			sort.Strings(ports)
+		}
+		return nil, map[string]any{"ports": ports}, nil
+	})
+
+	return s
+}
+
+// mcpHTTPHandler returns the streamable-HTTP MCP handler wired to our app.
+func (a *App) mcpHTTPHandler() http.Handler {
+	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+		return a.mcpNewServer()
+	}, &mcp.StreamableHTTPOptions{Stateless: true})
+}
