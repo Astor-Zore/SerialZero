@@ -130,6 +130,7 @@ type App struct {
 	cancel        context.CancelFunc
 	scriptEngine  *ScriptEngine
 	instancePort  int
+	isReconnecting bool
 	instanceTitle string
 	configFile    string
 	logManager    *LogFileManager
@@ -1090,6 +1091,9 @@ func (a *App) handleConnect(c *gin.Context) {
 		c.JSON(200, gin.H{"status": "already connected"})
 		return
 	}
+	if a.isReconnecting {
+		a.stopReconnectWatch() // manual connect takes priority over the watcher
+	}
 	cfg := &serial.Config{
 		Name: a.config.Serial.Port,
 		Baud: a.config.Serial.Baud,
@@ -1118,7 +1122,12 @@ func (a *App) handleConnect(c *gin.Context) {
 
 func (a *App) handleDisconnect(c *gin.Context) {
 	if !a.isConnected {
-		c.JSON(200, gin.H{"status": "not connected"})
+		if a.isReconnecting {
+			a.stopReconnectWatch() // user explicitly gives up on the dead port
+			c.JSON(200, gin.H{"status": "disconnected"})
+		} else {
+			c.JSON(200, gin.H{"status": "not connected"})
+		}
 		return
 	}
 	if a.sessionLog != nil {
@@ -1138,6 +1147,106 @@ func (a *App) handleDisconnect(c *gin.Context) {
 	// them; they exit via ioDone instead. New channels are created on connect.
 	a.broadcast(map[string]interface{}{"type": "status", "message": "Serial port disconnected"})
 	c.JSON(200, gin.H{"status": "disconnected"})
+}
+
+// stopReconnectWatch cancels an in-flight reconnect watcher (manual connect
+// or disconnect during the wait).
+func (a *App) stopReconnectWatch() {
+	a.mu.Lock()
+	a.isReconnecting = false
+	port := a.port
+	a.port = nil
+	a.mu.Unlock()
+	if port != nil {
+		port.Close()
+	}
+}
+
+// watchForReconnect: the read loop detected the port is gone (unplugged).
+// Poll for the device to reappear and transparently resume the session —
+// channels and session log carry over, so the frontend never sees a break.
+// Gives up after 5 minutes and hands control back to the user.
+func (a *App) watchForReconnect() {
+	a.mu.Lock()
+	if !a.isConnected || a.isReconnecting {
+		a.mu.Unlock()
+		return // manual disconnect beat us to it, or a watcher already runs
+	}
+	a.isReconnecting = true
+	deadPort := a.port
+	a.mu.Unlock()
+
+	// Close the dead handle (harmless if already invalidated) so OpenPort
+	// below is the sole owner of the device when it reappears.
+	if deadPort != nil {
+		deadPort.Close()
+	}
+	a.isConnected = false
+	a.broadcast(map[string]interface{}{
+		"type":    "reconnect_wait",
+		"message": fmt.Sprintf("Port %s removed — waiting for reinsertion", a.config.Serial.Port),
+	})
+
+	cfg := &serial.Config{
+		Name:        a.config.Serial.Port,
+		Baud:        a.config.Serial.Baud,
+		Size:        byte(a.config.Serial.Databits),
+		StopBits:    serial.StopBits(a.config.Serial.Stopbits),
+		Parity:      serial.Parity(a.config.Serial.Parity[0]),
+		ReadTimeout: time.Millisecond * 100,
+	}
+	const maxWait = 300 // seconds
+	for i := 0; i < maxWait; i++ {
+		time.Sleep(time.Second)
+		a.mu.Lock()
+		if !a.isReconnecting { // user disconnected or connected manually
+			a.mu.Unlock()
+			return
+		}
+		a.mu.Unlock()
+		port, err := serial.OpenPort(cfg)
+		if err != nil {
+			continue // still unplugged
+		}
+		// Device is back: resume the session with the existing channels,
+		// log file, and frontend state.
+		a.mu.Lock()
+		if !a.isReconnecting { // manual action raced us to the lock
+			a.mu.Unlock()
+			port.Close()
+			return
+		}
+		a.isReconnecting = false
+		a.port = port
+		a.isConnected = true
+		// Retire the old ioDone: the pre-unplug processReceiver/writeLoop are
+		// still parked on the channels (nothing closed ioDone while we waited).
+		// Signal them out, then issue a fresh one so the new goroutine set has
+		// a live stop signal. Two consumers on receiveChan would interleave
+		// mid-line and garble the terminal — exactly what a plain reconnect
+		// bug looks like.
+		if a.ioDone != nil {
+			close(a.ioDone)
+		}
+		a.ioDone = make(chan struct{})
+		a.mu.Unlock()
+		go a.readData()
+		go a.processReceiver()
+		go a.writeLoop()
+		a.broadcast(map[string]interface{}{
+			"type":    "reconnected",
+			"message": fmt.Sprintf("Port %s reconnected", a.config.Serial.Port),
+		})
+		return
+	}
+	// Timed out waiting.
+	a.mu.Lock()
+	a.isReconnecting = false
+	a.mu.Unlock()
+	a.broadcast(map[string]interface{}{
+		"type":    "reconnect_failed",
+		"message": fmt.Sprintf("Port %s did not reappear within 5 min — click Connect to retry", a.config.Serial.Port),
+	})
 }
 
 func (a *App) handleScan(c *gin.Context) {
@@ -1384,10 +1493,14 @@ func (a *App) handleSend(c *gin.Context) {
 }
 
 func (a *App) readData() {
+	// Pin the stop channel at entry: swapping a.ioDone while an old
+	// goroutine is mid-iteration must not strand it on the new channel.
+	done := a.ioDone
 	buf := make([]byte, 4096)
+	deadCount := 0 // consecutive non-timeout read errors → port removed
 	for {
 		select {
-		case <-a.ioDone:
+		case <-done:
 			return
 		default:
 		}
@@ -1404,20 +1517,32 @@ func (a *App) readData() {
 			}
 			if strings.Contains(err.Error(), "timeout") {
 				if n == 0 {
+					deadCount = 0
 					time.Sleep(10 * time.Millisecond)
 					continue
 				}
 			} else {
+				// Non-timeout errors on a USB CDC serial port are almost
+				// always "device unplugged" (invalidated handle). Three in
+				// a row means the port is gone — fall into reconnect-watch
+				// mode instead of silently spinning forever.
+				deadCount++
+				if deadCount >= 3 {
+					go a.watchForReconnect()
+					return
+				}
 				time.Sleep(10 * time.Millisecond)
 				continue
 			}
+		} else {
+			deadCount = 0
 		}
 		if n > 0 {
 			data := make([]byte, n)
 			copy(data, buf[:n])
 			select {
 			case a.receiveChan <- data:
-			case <-a.ioDone:
+			case <-done:
 				return
 			}
 		}
@@ -1425,9 +1550,10 @@ func (a *App) readData() {
 }
 
 func (a *App) writeLoop() {
+	done := a.ioDone // pinned; see readData
 	for {
 		select {
-		case <-a.ioDone:
+		case <-done:
 			return
 		case data := <-a.writeChan:
 			if a.port == nil {
@@ -1449,6 +1575,7 @@ func (a *App) writeLoop() {
 }
 
 func (a *App) processReceiver() {
+	done := a.ioDone // pinned; see readData
 	const flushInterval = 50 * time.Millisecond
 	var pending []byte
 	timer := time.NewTimer(flushInterval)
@@ -1457,7 +1584,7 @@ func (a *App) processReceiver() {
 
 	for {
 		select {
-		case <-a.ioDone:
+		case <-done:
 			if len(pending) > 0 {
 				a.processAndBroadcast(pending)
 			}
