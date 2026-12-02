@@ -525,7 +525,10 @@ class TimeGutter {
 function getFullFontStack(userFont) { if (!userFont || userFont.trim() === '') { return DEFAULT_FONT_STACK; } return `${userFont}, ${DEFAULT_FONT_STACK}`; }
 function syncShellUI(enabled) { if (enabled) { outputContainer.style.display = 'none'; shellArea.style.display = 'flex'; inputArea.style.display = 'none'; updateGutterVisibility(); } else { outputContainer.style.display = 'flex'; shellArea.style.display = 'none'; inputArea.style.display = 'flex'; } }
 function updateGutterVisibility() { if (!timeGutterEl) return; timeGutterEl.style.display = 'block'; if(timeGutter) timeGutter.render(); if(term && fitAddon) fitAddon.fit(); }
-function initWebSocket() { const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'; ws = new WebSocket(`${wsProtocol}//${window.location.host}/ws`); ws.onopen = () => console.log('WebSocket connected'); ws.onmessage = (event) => { try { const data = JSON.parse(event.data); switch(data.type) { case 'message': if (shellEnabled) { if (term) { let msg = data.message.replace(/\r?\n/g, '\r\n'); if (!isDeviceEcho(msg)) { term.write(applyShellHighlight(msg)); scheduleFilterUpdate(); } } else addToOutput(data.message); } else { addToOutput(cleanTraditionalLine(data.message)); } break; case 'script_log': appendToScriptConsole(data.message); break; case 'config': if (data.config) updateConfig(data.config); if (data.connected !== undefined) updateConnectionStatus(data.connected); if (data.mode) updateMode(data.mode); break; case 'status': console.log('Status:', data.message); break; case 'mode': updateMode(data.mode); break; case 'clear': clearOutput(false); break; } } catch (error) { console.error('Parse error:', error); } }; ws.onclose = () => setTimeout(initWebSocket, 1000); ws.onerror = (error) => console.error('WS error:', error); }
+function initWebSocket() { const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'; ws = new WebSocket(`${wsProtocol}//${window.location.host}/ws`); ws.onopen = () => console.log('WebSocket connected'); ws.onmessage = (event) => { try { const data = JSON.parse(event.data); switch(data.type) { case 'message': if (shellEnabled) { if (term) { let msg = data.message.replace(/\r?\n/g, '\r\n'); if (!isDeviceEcho(msg)) { term.write(applyShellHighlight(msg)); scheduleFilterUpdate(); } } else addToOutput(data.message); } else { addToOutput(cleanTraditionalLine(data.message)); } break; case 'script_log': appendToScriptConsole(data.message); break; case 'config': if (data.config) updateConfig(data.config); if (data.connected !== undefined) updateConnectionStatus(data.connected); if (data.mode) updateMode(data.mode); break; case 'status': console.log('Status:', data.message); toast(data.message, 'info'); break;
+case 'reconnect_wait': sbUpdateReconnecting(true); toast(data.message + ' — auto-reconnect watching…', 'warn', 5000); break;
+case 'reconnected': sbUpdateReconnecting(false); updateConnectionStatus(true); toast('✓ ' + data.message + ' — session resumed', 'ok', 4000); break;
+case 'reconnect_failed': sbUpdateReconnecting(false); toast(data.message, 'error', 8000); break; case 'mode': updateMode(data.mode); break; case 'clear': clearOutput(false); break; } } catch (error) { console.error('Parse error:', error); } }; ws.onclose = () => setTimeout(initWebSocket, 1000); ws.onerror = (error) => console.error('WS error:', error); }
 
 // ---- Echo suppression ----
 // Many devices echo back what you send. After a quick command or a send we
@@ -677,7 +680,16 @@ function sbUpdateConnection(connected) {
     const dot = document.getElementById('sb-dot');
     const txt = document.getElementById('sb-conn');
     if (dot) dot.className = 'sb-dot' + (connected ? ' connected' : '');
-    if (txt) txt.textContent = connected ? 'Connected' : 'Disconnected';
+    if (txt) { txt.textContent = connected ? 'Connected' : 'Disconnected'; txt.classList.remove('reconnecting'); }
+}
+function sbUpdateReconnecting(waiting) {
+    const dot = document.getElementById('sb-dot');
+    const txt = document.getElementById('sb-conn');
+    if (dot) dot.className = 'sb-dot' + (waiting ? ' reconnecting' : '');
+    if (txt) {
+        if (waiting) { txt.textContent = 'Waiting for device…'; txt.classList.add('reconnecting'); }
+        else { txt.classList.remove('reconnecting'); if (txt.textContent === 'Waiting for device…') txt.textContent = 'Disconnected'; }
+    }
 }
 function sbUpdateMode() {
     const el = document.getElementById('sb-mode');

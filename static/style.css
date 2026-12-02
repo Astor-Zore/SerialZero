@@ -531,6 +531,10 @@ tr:hover { background-color: color-mix(in srgb, var(--text-primary) 3%, transpar
 .toast-bar { width: 3px; align-self: stretch; flex-shrink: 0; background-color: var(--accent-color); }
 .toast.warn .toast-bar { background-color: var(--warning-color); }
 .toast.error .toast-bar { background-color: var(--danger-color); }
+.toast.ok .toast-bar { background-color: var(--success-color); }
+/* Reconnect-waiting state on the status bar: amber, pulsing. */
+.sb-dot.reconnecting { background-color: var(--warning-color); animation: sb-breathe 0.8s ease-in-out infinite; }
+#sb-conn.reconnecting { color: var(--warning-color); font-weight: 600; }
 .toast-msg { padding: 8px 14px; font-size: 12px; color: var(--text-primary); white-space: pre-wrap; word-break: break-all; }
 
 /* Undo strip after a raw-mode Clear: sits above the statusbar. */
