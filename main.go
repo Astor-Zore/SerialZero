@@ -161,6 +161,14 @@ type ApiEntry struct {
 	Data      string `json:"data"`
 }
 
+// BatchItem is one command in a serialzero_send_batch sequence.
+type BatchItem struct {
+	Data            string `json:"data" jsonschema:"text/command to send"`
+	Newline         string `json:"newline,omitempty" jsonschema:"line ending (default CRLF; see serialzero_send)"`
+	Expect          string `json:"expect,omitempty" jsonschema:"optional substring to wait for in this command's response"`
+	ExpectTimeoutMs int    `json:"expect_timeout_ms,omitempty" jsonschema:"expect timeout ms (default 5000, max 30000)"`
+}
+
 const apiRingCapacity = 4096
 
 // ================= SESSION LOG (auto disk logging) =================
@@ -1430,41 +1438,115 @@ func (a *App) scriptLogBroadcast(msg string) {
 // watermark (advanced past everything scanned), and whether it timed out.
 // On a match it keeps draining briefly (up to 150ms) so multi-line responses
 // arrive in one result.
+// mcpSendOne sends one payload (with the serialzero_send semantics) and,
+// if expect != "", waits for it. Shared by serialzero_send and send_batch.
+func (a *App) mcpSendOne(ctx context.Context, data, newline, expect string, expectTimeoutMs int) (map[string]any, bool) {
+	a.mu.Lock()
+	connected := a.isConnected && a.port != nil
+	a.mu.Unlock()
+	if !connected {
+		return map[string]any{"ok": false, "error": "serial port not connected"}, false
+	}
+	payload := data
+	switch newline {
+	case "\r", "\n", "\r\n":
+		if !strings.HasSuffix(payload, newline) {
+			payload += newline
+		}
+	case "none":
+	default: // default and "": CRLF
+		if !strings.HasSuffix(payload, "\r\n") && !strings.HasSuffix(payload, "\r") && !strings.HasSuffix(payload, "\n") {
+			payload += "\r\n"
+		}
+	}
+	if payload == "" {
+		return map[string]any{"ok": false, "error": "empty payload"}, false
+	}
+	// Wait watermark: captured BEFORE the tx entry is appended, so only
+	// device output that arrives after the send is matched.
+	a.apiMu.Lock()
+	since := a.rxSeq
+	a.apiMu.Unlock()
+	select {
+	case a.writeChan <- []byte(payload):
+	default:
+		return map[string]any{"ok": false, "error": "write queue full"}, false
+	}
+	a.apiAppend("tx", []byte(payload))
+	result := map[string]any{"ok": true, "sent": payload}
+	if expect != "" {
+		if expectTimeoutMs <= 0 || expectTimeoutMs > 30000 {
+			expectTimeoutMs = 5000
+		}
+		matches, next, timedOut := a.waitScan(ctx, since, expect, time.Duration(expectTimeoutMs)*time.Millisecond)
+		result["matched"] = matches
+		result["next"] = next
+		result["timed_out"] = timedOut
+	}
+	return result, true
+}
+
 func (a *App) waitScan(ctx context.Context, since int64, pattern string, timeout time.Duration) ([]string, int64, bool) {
 	deadline := time.Now().Add(timeout)
 	next := since
-	var matched []string
-	matchedAt := time.Time{} // time of the last new matched/scanned entry
+	// acc accumulates rx text since the watermark. Serial data arrives in
+	// arbitrary chunks: a target line may straddle two entries (or a partial
+	// line is flushed without a newline), so per-entry matching misses it.
+	// Matching against the joined text is chunk-boundary-proof.
+	acc := ""
+	matched := false
+	lastDataAt := time.Time{} // time new data was last appended
 	for {
 		entries, _, _ := a.apiEntries(next, 64)
 		for _, e := range entries {
 			next = e.Seq + 1
-			matchedAt = time.Now()
 			if e.Dir != "rx" {
 				continue
 			}
-			clean := logStripRegex.ReplaceAllString(e.Data, "")
-			if strings.Contains(clean, pattern) {
-				matched = append(matched, clean)
-			}
+			acc += logStripRegex.ReplaceAllString(e.Data, "")
+			lastDataAt = time.Now()
+		}
+		// cap the accumulator so a chatty device cannot grow it unbounded;
+		// keep the last 32KB (a matched line is well under that).
+		if len(acc) > 32*1024 {
+			acc = acc[len(acc)-32*1024:]
+		}
+		if strings.Contains(acc, pattern) {
+			matched = true
 		}
 		now := time.Now()
-		if len(matched) > 0 {
-			// Matched: drain the tail of the response — keep collecting until
-		// new data stops arriving for 150ms (multi-line responses arrive in
-		// one result), but never later than deadline + 150ms.
-			if now.After(matchedAt.Add(150 * time.Millisecond)) || now.After(deadline.Add(150 * time.Millisecond)) {
-				return matched, next, false
+		if matched {
+			// Drain the tail of the response: keep collecting until new data
+			// stops arriving for 150ms (multi-line responses return in one
+			// result), but never later than deadline + 150ms.
+			if now.After(lastDataAt.Add(150 * time.Millisecond)) || now.After(deadline.Add(150 * time.Millisecond)) {
+				return extractLinesWith(acc, pattern), next, false
 			}
 		} else if now.After(deadline) {
-			return matched, next, true
+			return nil, next, true
 		}
 		select {
 		case <-ctx.Done():
-			return matched, next, false
+			return nil, next, false
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
+}
+
+// extractLinesWith returns the individual lines of text containing pattern
+// (bounded), so the caller sees whole lines rather than raw chunks.
+func extractLinesWith(text, pattern string) []string {
+	var out []string
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if strings.Contains(line, pattern) {
+			out = append(out, line)
+			if len(out) >= 20 {
+				break
+			}
+		}
+	}
+	return out
 }
 
 // grepSessionLog scans the last N lines of the session log file for a
@@ -2874,6 +2956,7 @@ func getFileSize(path string) int64 {
 //	serialzero_status   — connection state + sequence watermark
 //	serialzero_read     — incremental data since a sequence number (strip_ansi/contains/dir filters)
 //	serialzero_send     — send data, optionally waiting for the response (expect)
+//	serialzero_send_batch — sequential command list, each with its own expect
 //	serialzero_wait     — block until a pattern appears in device output
 //	serialzero_scan     — list available COM ports
 //	serialzero_grep     — search the full session log (lossless history)
@@ -2980,8 +3063,24 @@ func (a *App) mcpNewServer() *mcp.Server {
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
 		Data            string `json:"data" jsonschema:"text/command to send to the device"`
 		Newline         string `json:"newline,omitempty" jsonschema:"line ending to append; default CRLF (\"\r\n\" — works for embedded shells and console logs); \"\n\" for Linux-style shells, \"\r\" for CR-only shells, \"none\" for raw data"`
+		AppendNewline   *bool  `json:"append_newline,omitempty" jsonschema:"deprecated alias from the old tool: true = default line ending, false = no line ending (prefer 'newline')"`
 		Expect          string `json:"expect,omitempty" jsonschema:"optional substring to wait for in the device response; the call blocks until it appears or the timeout expires"`
 		ExpectTimeoutMs int    `json:"expect_timeout_ms,omitempty" jsonschema:"timeout for 'expect' in milliseconds (default 5000, max 30000)"`
+	}) (*mcp.CallToolResult, any, error) {
+		newline := in.Newline
+		if newline == "" && in.AppendNewline != nil {
+			newline = map[bool]string{true: "", false: "none"}[*in.AppendNewline]
+		}
+		result, _ := a.mcpSendOne(ctx, in.Data, newline, in.Expect, in.ExpectTimeoutMs)
+		return nil, result, nil
+	})
+
+	// ---- serialzero_send_batch ----
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "serialzero_send_batch",
+		Description: "Send a sequence of commands in ONE call — the batch equivalent of serialzero_send, each item optionally waiting for its own 'expect' pattern. Ideal for scripted regressions (e.g. play every prompt id and confirm each one) that would otherwise cost one tool call per item. Items run sequentially; execution stops at the first item whose expect times out (see the results array: items after the failing one are marked skipped). Each item: {data, newline, expect, expect_timeout_ms}. Keep batches <=20 items and expect timeouts small — total wall time is the sum of the items.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
+		Items    []BatchItem `json:"items" jsonschema:"commands to send in order (max 20)"`
 	}) (*mcp.CallToolResult, any, error) {
 		a.mu.Lock()
 		connected := a.isConnected && a.port != nil
@@ -2989,46 +3088,42 @@ func (a *App) mcpNewServer() *mcp.Server {
 		if !connected {
 			return nil, map[string]any{"ok": false, "error": "serial port not connected"}, nil
 		}
-		payload := in.Data
-		switch in.Newline {
-		case "\r", "\n", "\r\n":
-			if !strings.HasSuffix(payload, in.Newline) {
-				payload += in.Newline
+		if len(in.Items) > 20 {
+			return nil, map[string]any{"ok": false, "error": "too many items (max 20)"}, nil
+		}
+		type itemResult struct {
+			Data     string   `json:"data"`
+			Sent     bool     `json:"sent"`
+			Matched  []string `json:"matched,omitempty"`
+			TimedOut bool     `json:"timed_out"`
+			Note     string   `json:"note,omitempty"`
+		}
+		var results []itemResult
+		skipped := false
+		for _, it := range in.Items {
+			if skipped {
+				results = append(results, itemResult{Data: it.Data, Note: "skipped (earlier item failed)"})
+				continue
 			}
-		case "none":
-		default: // default and "": CRLF — safe for embedded shells (the CR
-			// executes the command) and for line-log style console output.
-			if !strings.HasSuffix(payload, "\r\n") && !strings.HasSuffix(payload, "\r") && !strings.HasSuffix(payload, "\n") {
-				payload += "\r\n"
+			sendRes, _ := a.mcpSendOne(ctx, it.Data, it.Newline, it.Expect, it.ExpectTimeoutMs)
+			r := itemResult{Data: it.Data, Sent: sendRes["ok"] == true}
+			if m, ok := sendRes["matched"]; ok {
+				r.Matched, _ = m.([]string)
 			}
-		}
-		if payload == "" {
-			return nil, map[string]any{"ok": false, "error": "empty payload"}, nil
-		}
-		// Wait watermark: start expecting from the current end of the ring
-		// BEFORE the tx is appended, so only device output that arrives after
-		// the send is matched.
-		a.apiMu.Lock()
-		since := a.rxSeq
-		a.apiMu.Unlock()
-		select {
-		case a.writeChan <- []byte(payload):
-		default:
-			return nil, map[string]any{"ok": false, "error": "write queue full"}, nil
-		}
-		a.apiAppend("tx", []byte(payload))
-		result := map[string]any{"ok": true, "sent": payload}
-		if in.Expect != "" {
-			timeoutMs := in.ExpectTimeoutMs
-			if timeoutMs <= 0 || timeoutMs > 30000 {
-				timeoutMs = 5000
+			if t, ok := sendRes["timed_out"]; ok {
+				r.TimedOut = t == true
 			}
-			matches, next, timedOut := a.waitScan(ctx, since, in.Expect, time.Duration(timeoutMs)*time.Millisecond)
-			result["matched"] = matches
-			result["next"] = next
-			result["timed_out"] = timedOut
+			if !r.Sent {
+				r.Note = "send failed"
+				skipped = true
+			} else if it.Expect != "" && r.TimedOut {
+				skipped = true
+			}
+			results = append(results, r)
 		}
-		return nil, result, nil
+		ok := !skipped
+		return nil, map[string]any{"ok": ok, "results": results,
+			"note": "items after the first failure are skipped; re-run from there, or drop expects if you just want fire-and-forget"}, nil
 	})
 
 	// ---- serialzero_wait ----
@@ -3222,10 +3317,29 @@ func (a *App) mcpNewServer() *mcp.Server {
 	// ---- serialzero_clear ----
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "serialzero_clear",
-		Description: "Clear the agent data buffer: all previously received entries are discarded and the sequence counter resets to 0. Use this when you want to start watching the device afresh — afterwards, call serialzero_read with since=0 to see only data that arrives after the clear. Does not touch the on-disk session log or the terminal display.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+		Description: "Start a fresh test epoch: resets the agent data buffer (sequence back to 0 — read with since=0 to see only new data) and by default also rotates the session log file, so serialzero_grep afterwards sees only this epoch. Does not touch the terminal display.",
+	}, func(_ context.Context, _ *mcp.CallToolRequest, in struct {
+		RotateLog bool `json:"rotate_log,omitempty" jsonschema:"also close the current session log file and start a fresh one (default true) — greps after the clear see only the new session"`
+	}) (*mcp.CallToolResult, any, error) {
 		a.apiClear()
-		return nil, map[string]any{"ok": true, "rx_seq": 0, "note": "buffer cleared; read with since=0 to see only new data"}, nil
+		rotate := in.RotateLog // default true for a clean testing epoch
+		logPath := ""
+		if rotate && a.sessionLog != nil {
+			old := a.sessionLog.path
+			a.mu.Lock()
+			a.sessionLog.Close()
+			a.sessionLog = StartSessionLog(a.config.Serial.Port, a.config.Log.Path, a.config.UI.Timestamp)
+			a.mu.Unlock()
+			if a.sessionLog != nil {
+				logPath = a.sessionLog.path
+			}
+			a.broadcast(map[string]interface{}{"type": "status", "message": fmt.Sprintf("Session log rotated (%s → new file)", filepath.Base(old))})
+		}
+		note := "buffer cleared; read with since=0 to see only new data"
+		if logPath != "" {
+			note += "; new session log: " + logPath
+		}
+		return nil, map[string]any{"ok": true, "rx_seq": 0, "new_log": logPath, "note": note}, nil
 	})
 
 	return s
