@@ -994,6 +994,7 @@ func (a *App) runWebServer() {
 	api.GET("/data", a.handleApiData)
 	api.POST("/send", a.handleApiSend)
 	api.GET("/scan", a.handleApiScan)
+	api.POST("/clear", a.handleApiClear)
 
 	// ---- MCP endpoint (same bearer-token guard) ----
 	mcpHandler := a.mcpHTTPHandler()
@@ -1379,6 +1380,17 @@ func (a *App) apiEntries(since int64, limit int) (entries []ApiEntry, next int64
 	return entries, next + 1, truncated
 }
 
+// apiClear drops all buffered entries and resets the sequence counter, so a
+// fresh reader can start from since=0 again.
+func (a *App) apiClear() int64 {
+	a.apiMu.Lock()
+	a.rxBuf = a.rxBuf[:0]
+	a.rxSeq = 0
+	a.rxDropped = 0
+	a.apiMu.Unlock()
+	return 0
+}
+
 func (a *App) apiAuth(c *gin.Context) bool {
 	h := c.GetHeader("Authorization")
 	return h == "Bearer "+a.config.APIKey && a.config.APIKey != ""
@@ -1451,6 +1463,14 @@ func (a *App) handleApiSend(c *gin.Context) {
 	}
 	a.apiAppend("tx", payload)
 	c.JSON(200, gin.H{"ok": true})
+}
+
+// handleApiClear resets the agent ring buffer. After this, GET /api/data
+// (since=0) returns only what arrived after the clear — the natural
+// "start fresh" primitive for agents.
+func (a *App) handleApiClear(c *gin.Context) {
+	a.apiClear()
+	c.JSON(200, gin.H{"ok": true, "rx_seq": 0})
 }
 
 // handleRotateApiKey generates a fresh agent API key. Writes both the live
@@ -2725,6 +2745,7 @@ func getFileSize(path string) int64 {
 //	serialzero_read     — incremental data since a sequence number
 //	serialzero_send     — send data to the device
 //	serialzero_scan     — list available COM ports
+//	serialzero_clear    — reset the buffer so reads start fresh
 //
 // Mounted at /mcp (Streamable HTTP transport) and guarded by the same
 // api_key as the REST API. Register from a terminal:
@@ -2759,7 +2780,7 @@ func (a *App) mcpStatus() mcpStatusSnapshot {
 		Port: port, Baud: baud, RxSeq: seq, RxDropped: dropped, LogFile: logFile}
 }
 
-// mcpNewServer builds the MCP server with our five tools.
+//	mcpNewServer builds the MCP server with our tools.
 func (a *App) mcpNewServer() *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "serialzero", Title: "SerialZero", Version: "1.0.0"}, nil)
 
@@ -2840,6 +2861,15 @@ func (a *App) mcpNewServer() *mcp.Server {
 			sort.Strings(ports)
 		}
 		return nil, map[string]any{"ports": ports}, nil
+	})
+
+	// ---- serialzero_clear ----
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "serialzero_clear",
+		Description: "Clear the agent data buffer: all previously received entries are discarded and the sequence counter resets to 0. Use this when you want to start watching the device afresh — afterwards, call serialzero_read with since=0 to see only data that arrives after the clear. Does not touch the on-disk session log or the terminal display.",
+	}, func(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+		a.apiClear()
+		return nil, map[string]any{"ok": true, "rx_seq": 0, "note": "buffer cleared; read with since=0 to see only new data"}, nil
 	})
 
 	return s

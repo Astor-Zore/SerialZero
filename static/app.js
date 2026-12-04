@@ -1439,7 +1439,7 @@ function aiAgentModal() {
     const curlCmd = `curl -H "Authorization: Bearer ${aiApiKey}" localhost:${port}/api/status`;
     // URL must come BEFORE --header: --header is variadic and would swallow the URL.
     const mcpCmd = `claude mcp add --transport http serialzero http://localhost:${port}/mcp --header "Authorization: Bearer ${aiApiKey}"`;
-    const piCmd = `pi mcp add serialzero --url http://localhost:${port}/mcp --header 'Authorization: Bearer ${aiApiKey}'`;
+    const piCmd = `pi mcp add serialzero --url http://localhost:${port}/mcp --header 'Authorization=Bearer ${aiApiKey}'`;
     body.innerHTML = `
         <h3>AI &amp; Agent API</h3>
         <div class="ai-form">

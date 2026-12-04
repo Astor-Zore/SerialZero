@@ -77,13 +77,16 @@ curl -X POST -H "Authorization: Bearer <key>" -H "Content-Type: application/json
 
 # list COM ports
 curl -H "Authorization: Bearer <key>" localhost:8080/api/scan
+
+# clear the buffer — reads start fresh afterwards
+curl -X POST -H "Authorization: Bearer <key>" localhost:8080/api/clear
 ```
 
 Claude Desktop / other MCP clients: add the same URL + `Authorization` header to your `mcpServers` config.
 
 ### What the agent gets
 
-Four MCP tools (or their REST equivalents): `serialzero_status` · `serialzero_read` · `serialzero_send` · `serialzero_scan`. Each tool's description teaches the agent the incremental protocol — agents need no extra docs.
+Five MCP tools (or their REST equivalents): `serialzero_status` · `serialzero_read` · `serialzero_send` · `serialzero_scan` · `serialzero_clear`. Each tool's description teaches the agent the incremental protocol — agents need no extra docs. `serialzero_clear` resets the buffer so the agent can start watching the device afresh (`since=0` then returns only new data).
 
 ### Try saying (to your AI)
 
