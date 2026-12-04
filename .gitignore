@@ -6,3 +6,4 @@ serialzero_new*
 # local-only scripts: keep tracking existing ones, ignore new additions
 # (uncomment the next line to also ignore new scripts)
 # scripts/*
+graphify-out/
