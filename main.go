@@ -144,7 +144,14 @@ type App struct {
 	rxBuf   []ApiEntry // ring buffer of RX/TX entries for agent polling
 	rxSeq   int64      // last assigned sequence number
 	rxDropped int      // entries evicted by ring-buffer wraparound
+	lastRxAt time.Time // time of last device output (guarded by apiMu)
+
+	// ---- script console log (mirrored for agent visibility) ----
+	scriptLogMu    sync.Mutex
+	scriptLogRing []string // last N script console lines
 }
+
+const scriptLogRingCapacity = 64
 
 // ApiEntry is one record in the agent-visible serial activity log.
 type ApiEntry struct {
@@ -312,6 +319,7 @@ type ScriptEngine struct {
 	cancel context.CancelFunc
 	serialDataChan chan string
 	isRunning bool
+	currentScript string
 	mu sync.Mutex
 }
 
@@ -1143,6 +1151,17 @@ func (a *App) handleConnect(c *gin.Context) {
 	if a.isReconnecting {
 		a.stopReconnectWatch() // manual connect takes priority over the watcher
 	}
+	if err := a.connectCore(); err != nil {
+		c.JSON(200, gin.H{"status": "error", "message": err.Error()})
+		return
+	}
+	a.broadcast(map[string]interface{}{"type": "status", "message": fmt.Sprintf("Serial port %s connected", a.config.Serial.Port)})
+	c.JSON(200, gin.H{"status": "connected"})
+}
+
+// connectCore opens the serial port using the current a.config.Serial
+// settings and starts the IO goroutines. Callers broadcast the UI status.
+func (a *App) connectCore() error {
 	cfg := &serial.Config{
 		Name: a.config.Serial.Port,
 		Baud: a.config.Serial.Baud,
@@ -1153,8 +1172,7 @@ func (a *App) handleConnect(c *gin.Context) {
 	}
 	port, err := serial.OpenPort(cfg)
 	if err != nil {
-		c.JSON(200, gin.H{"status": "error", "message": err.Error()})
-		return
+		return err
 	}
 	a.port = port
 	a.isConnected = true
@@ -1165,8 +1183,7 @@ func (a *App) handleConnect(c *gin.Context) {
 	go a.readData()
 	go a.processReceiver()
 	go a.writeLoop()
-	a.broadcast(map[string]interface{}{"type": "status", "message": fmt.Sprintf("Serial port %s connected", a.config.Serial.Port)})
-	c.JSON(200, gin.H{"status": "connected"})
+	return nil
 }
 
 func (a *App) handleDisconnect(c *gin.Context) {
@@ -1332,6 +1349,9 @@ func (a *App) handleScan(c *gin.Context) {
 func (a *App) apiAppend(dir string, data []byte) {
 	a.apiMu.Lock()
 	a.rxSeq++
+	if dir == "rx" {
+		a.lastRxAt = time.Now()
+	}
 	e := ApiEntry{Seq: a.rxSeq, Dir: dir, Ts: time.Now().Format("15:04:05.000"), Data: string(data)}
 	if len(a.rxBuf) >= apiRingCapacity {
 		// Full ring: seq s lives at slice index (s-1)%cap (matches the
@@ -1391,11 +1411,119 @@ func (a *App) apiClear() int64 {
 	return 0
 }
 
+// scriptLogBroadcast mirrors a script console line into a bounded ring (for
+// agent visibility via the MCP script tool) and forwards it to the UI.
+func (a *App) scriptLogBroadcast(msg string) {
+	a.scriptLogMu.Lock()
+	a.scriptLogRing = append(a.scriptLogRing, msg)
+	if len(a.scriptLogRing) > scriptLogRingCapacity {
+		a.scriptLogRing = a.scriptLogRing[len(a.scriptLogRing)-scriptLogRingCapacity:]
+	}
+	a.scriptLogMu.Unlock()
+	a.broadcast(map[string]interface{}{"type": "script_log", "message": msg})
+}
+
+// waitScan blocks until an rx entry containing pattern arrives after the
+// given seq watermark, or the timeout expires. It polls the agent ring
+// buffer (cheap: apiMu only, never a.mu) so it cannot deadlock against the
+// serial IO goroutines. Returns matched lines (ANSI-stripped), the new
+// watermark (advanced past everything scanned), and whether it timed out.
+// On a match it keeps draining briefly (up to 150ms) so multi-line responses
+// arrive in one result.
+func (a *App) waitScan(ctx context.Context, since int64, pattern string, timeout time.Duration) ([]string, int64, bool) {
+	deadline := time.Now().Add(timeout)
+	next := since
+	var matched []string
+	matchedAt := time.Time{} // time of the last new matched/scanned entry
+	for {
+		entries, _, _ := a.apiEntries(next, 64)
+		for _, e := range entries {
+			next = e.Seq + 1
+			matchedAt = time.Now()
+			if e.Dir != "rx" {
+				continue
+			}
+			clean := logStripRegex.ReplaceAllString(e.Data, "")
+			if strings.Contains(clean, pattern) {
+				matched = append(matched, clean)
+			}
+		}
+		now := time.Now()
+		if len(matched) > 0 {
+			// Matched: drain the tail of the response — keep collecting until
+		// new data stops arriving for 150ms (multi-line responses arrive in
+		// one result), but never later than deadline + 150ms.
+			if now.After(matchedAt.Add(150 * time.Millisecond)) || now.After(deadline.Add(150 * time.Millisecond)) {
+				return matched, next, false
+			}
+		} else if now.After(deadline) {
+			return matched, next, true
+		}
+		select {
+		case <-ctx.Done():
+			return matched, next, false
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// grepSessionLog scans the last N lines of the session log file for a
+// substring, returning matching lines (with context) and the number of
+// lines scanned. Line numbers in the result are 1-based within the scanned
+// tail. Read-only; the log writer keeps flushing to disk.
+func grepSessionLog(path, pattern string, lastN, ctxLines int) ([]map[string]any, int) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0
+	}
+	defer f.Close()
+	st, _ := f.Stat()
+	size := st.Size()
+	// Session logs are at most a few MB — read the whole file (bounded by
+	// a 64MB sanity cap) and take the tail; the chunked backwards walk is
+	// not worth the complexity at these sizes.
+	if size > 64*1024*1024 {
+		return nil, 0
+	}
+	buf, err := io.ReadAll(f)
+	if err != nil {
+		return nil, 0
+	}
+	lines := strings.Split(strings.TrimRight(string(buf), "\n"), "\n")
+	if len(lines) > lastN {
+		lines = lines[len(lines)-lastN:]
+	}
+	var out []map[string]any
+	for i, l := range lines {
+		if strings.Contains(l, pattern) {
+			entry := map[string]any{"line": i + 1, "text": l}
+			if ctxLines > 0 {
+				lo := i - ctxLines
+			if lo < 0 {
+				lo = 0
+			}
+			hi := i + ctxLines
+			if hi >= len(lines) {
+				hi = len(lines) - 1
+			}
+			var ctx []string
+			for j := lo; j <= hi; j++ {
+				if j != i {
+					ctx = append(ctx, lines[j])
+				}
+			}
+			entry["context"] = ctx
+			}
+			out = append(out, entry)
+		}
+	}
+	return out, len(lines)
+}
+
 func (a *App) apiAuth(c *gin.Context) bool {
 	h := c.GetHeader("Authorization")
 	return h == "Bearer "+a.config.APIKey && a.config.APIKey != ""
 }
-
 func (a *App) handleApiStatus(c *gin.Context) {
 	a.mu.Lock()
 	connected, port, baud := a.isConnected, a.config.Serial.Port, a.config.Serial.Baud
@@ -2012,7 +2140,7 @@ func (se *ScriptEngine) registerAPIs(L *lua.LState) {
 	// log(msg)
 	L.SetGlobal("log", L.NewFunction(func(L *lua.LState) int {
 		msg := L.CheckString(1)
-		se.app.broadcast(map[string]interface{}{"type": "script_log", "message": msg})
+		se.app.scriptLogBroadcast(msg)
 		return 0
 	}))
 
@@ -2048,10 +2176,11 @@ func (se *ScriptEngine) Run(filename string) {
 	se.mu.Lock()
 	if se.isRunning {
 		se.mu.Unlock()
-		se.app.broadcast(map[string]interface{}{"type": "script_log", "message": "⚠️ A script is already running."})
+		se.app.scriptLogBroadcast("⚠️ A script is already running.")
 		return
 	}
 	se.isRunning = true
+	se.currentScript = filename
 	se.mu.Unlock()
 
 	se.ctx, se.cancel = context.WithCancel(context.Background())
@@ -2063,20 +2192,21 @@ func (se *ScriptEngine) Run(filename string) {
 		defer func() {
 			se.mu.Lock()
 			se.isRunning = false
+			se.currentScript = ""
 			se.mu.Unlock()
 			L.Close()
-			se.app.broadcast(map[string]interface{}{"type": "script_log", "message": "🏁 Script execution finished."})
+			se.app.scriptLogBroadcast("🏁 Script execution finished.")
 		}()
 
 		if err := L.DoFile(filepath.Join("./scripts", filename)); err != nil {
-			se.app.broadcast(map[string]interface{}{"type": "script_log", "message": "❌ Script Error: " + err.Error()})
+			se.app.scriptLogBroadcast("❌ Script Error: " + err.Error())
 			return
 		}
 
 		mainFn := L.GetGlobal("main")
 		if mainFn.Type() == lua.LTFunction {
 			if err := L.CallByParam(lua.P{Fn: mainFn, NRet: 0, Protect: true}); err != nil {
-				se.app.broadcast(map[string]interface{}{"type": "script_log", "message": "❌ Runtime Error: " + err.Error()})
+				se.app.scriptLogBroadcast("❌ Runtime Error: " + err.Error())
 			}
 		}
 	}()
@@ -2094,7 +2224,7 @@ func (se *ScriptEngine) Stop() {
 		(e.g. blocked inside send()/wait()); without this, a subsequent Run() is silently
 		swallowed by the isRunning check while the old goroutine is still exiting. */
 		se.isRunning = false
-		se.app.broadcast(map[string]interface{}{"type": "script_log", "message": "🛑 Script forcefully stopped."})
+		se.app.scriptLogBroadcast("🛑 Script forcefully stopped.")
 	}
 }
 
@@ -2742,9 +2872,13 @@ func getFileSize(path string) int64 {
 // (Claude Code, Claude Desktop, Cursor, …) can drive the terminal natively:
 //
 //	serialzero_status   — connection state + sequence watermark
-//	serialzero_read     — incremental data since a sequence number
-//	serialzero_send     — send data to the device
+//	serialzero_read     — incremental data since a sequence number (strip_ansi/contains/dir filters)
+//	serialzero_send     — send data, optionally waiting for the response (expect)
+//	serialzero_wait     — block until a pattern appears in device output
 //	serialzero_scan     — list available COM ports
+//	serialzero_grep     — search the full session log (lossless history)
+//	serialzero_connect  — open/re-open the serial port (self-recovery)
+//	serialzero_script   — run/stop/list Lua automation scripts
 //	serialzero_clear    — reset the buffer so reads start fresh
 //
 // Mounted at /mcp (Streamable HTTP transport) and guarded by the same
@@ -2761,6 +2895,7 @@ type mcpStatusSnapshot struct {
 	Baud         int    `json:"baud"`
 	RxSeq        int64  `json:"rx_seq"`
 	RxDropped    int    `json:"rx_dropped"`
+	DeviceIdleMs int64  `json:"device_idle_ms"` // ms since last device output; -1 = none yet
 	LogFile      string `json:"log_file,omitempty"`
 }
 
@@ -2771,13 +2906,17 @@ func (a *App) mcpStatus() mcpStatusSnapshot {
 	a.mu.Unlock()
 	a.apiMu.Lock()
 	seq, dropped := a.rxSeq, a.rxDropped
+	idleMs := int64(-1)
+	if !a.lastRxAt.IsZero() {
+		idleMs = time.Since(a.lastRxAt).Milliseconds()
+	}
 	a.apiMu.Unlock()
 	var logFile string
 	if a.sessionLog != nil {
 		logFile = a.sessionLog.path
 	}
 	return mcpStatusSnapshot{Connected: connected, Reconnecting: reconnecting,
-		Port: port, Baud: baud, RxSeq: seq, RxDropped: dropped, LogFile: logFile}
+		Port: port, Baud: baud, RxSeq: seq, RxDropped: dropped, DeviceIdleMs: idleMs, LogFile: logFile}
 }
 
 //	mcpNewServer builds the MCP server with our tools.
@@ -2787,7 +2926,7 @@ func (a *App) mcpNewServer() *mcp.Server {
 	// ---- serialzero_status ----
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "serialzero_status",
-		Description: "Get the serial connection status: connected state, port, baud rate, receive sequence watermark (rx_seq), and the session log file path. Call this first to learn the current rx_seq before reading data.",
+		Description: "Get the serial connection status: connected state, port, baud, receive sequence watermark (rx_seq), ms since the last device output (device_idle_ms — use it to tell whether the device is quiet or hung), the session log file path, and whether any data was dropped from the ring buffer (rx_dropped). Call this first to learn rx_seq before reading data.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, mcpStatusSnapshot, error) {
 		return nil, a.mcpStatus(), nil
 	})
@@ -2795,29 +2934,54 @@ func (a *App) mcpNewServer() *mcp.Server {
 	// ---- serialzero_read ----
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "serialzero_read",
-		Description: "Read new serial data incrementally. Pass 'since' = the 'next' value from the previous read (0 on first call). Returns entries with seq/timestamp/direction/data, plus 'next' for the next call. If 'truncated' is true the buffer wrapped and older entries were lost — reset your view, do not concatenate. Raw data may contain ANSI escape codes; strip them when analyzing.",
+		Description: "Read new serial data incrementally. Pass 'since' = the 'next' value from the previous read (0 on first call). Returns entries with seq/timestamp/direction/data, plus 'next' for the next call. If 'truncated' is true the buffer wrapped and older entries were lost — switch to serialzero_grep on the session log instead of re-reading. 'strip_ansi' (default true) removes ANSI escapes and control chars from returned data. 'contains' filters to entries whose data includes that substring — when filtering, 'next' still advances past ALL scanned entries (filtered-out entries are consumed, never re-delivered), so keep passing the returned 'next' as-is. 'dir' filters by direction: rx (device output), tx (what was sent), or both (default).",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in struct {
-		Since int64 `json:"since" jsonschema:"sequence number to continue from; use 0 for the first call"`
-		Limit int   `json:"limit,omitempty" jsonschema:"max entries to return (default 200)"`
+		Since     int64  `json:"since" jsonschema:"sequence number to continue from; use 0 on the first call"`
+		Limit     int     `json:"limit,omitempty" jsonschema:"max entries to return (default 200)"`
+		StripANSI *bool   `json:"strip_ansi,omitempty" jsonschema:"strip ANSI escapes and control chars from returned data (default true)"`
+		Contains  string  `json:"contains,omitempty" jsonschema:"only return entries whose data contains this substring (the 'next' watermark still advances past skipped entries)"`
+		Dir       string  `json:"dir,omitempty" jsonschema:"filter by direction: rx, tx, or both (default both)"`
 	}) (*mcp.CallToolResult, any, error) {
 		limit := in.Limit
 		if limit <= 0 || limit > 2000 {
 			limit = 200
 		}
 		entries, next, truncated := a.apiEntries(in.Since, limit)
+		strip := in.StripANSI == nil || *in.StripANSI
+		dir := in.Dir
+		if dir != "rx" && dir != "tx" {
+			dir = ""
+		}
+		filtered := make([]ApiEntry, 0, len(entries))
+		for _, e := range entries {
+			if dir != "" && e.Dir != dir {
+				continue
+			}
+			data := e.Data
+			if strip {
+				data = logStripRegex.ReplaceAllString(data, "")
+			}
+			if in.Contains != "" && !strings.Contains(data, in.Contains) {
+				continue
+			}
+			e.Data = data
+			filtered = append(filtered, e)
+		}
 		return nil, map[string]any{
-			"entries":    entries, "next": next, "truncated": truncated,
-			"connected": a.isConnected,
+			"entries":    filtered, "next": next, "truncated": truncated,
+			"connected":  a.isConnected,
 		}, nil
 	})
 
 	// ---- serialzero_send ----
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "serialzero_send",
-		Description: "Send data to the serial device (ASCII text). Appends a newline automatically unless append_newline is false. After sending, call serialzero_read to see the device response.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, in struct {
+		Description: "Send data to the serial device, optionally waiting for the response in the same call. 'newline' controls the line ending appended: \"\r\" (recommended for embedded shells like Zephyr), \"\n\" (default), \"\r\n\", or \"none\". 'expect' (substring) makes the call block until a device line containing it arrives (or expect_timeout_ms, default 5000, elapses) — the matched lines are returned, so one call = send + receive. Without 'expect', call serialzero_read afterwards to see the response.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
 		Data            string `json:"data" jsonschema:"text to send to the device"`
-		AppendNewline   *bool `json:"append_newline,omitempty" jsonschema:"append a trailing newline (default true; most shells need it to execute)"`
+		Newline         string `json:"newline,omitempty" jsonschema:"line ending to append: \"\r\", \"\n\" (default), \"\r\n\", or \"none\""`
+		Expect          string `json:"expect,omitempty" jsonschema:"optional substring to wait for in the device response; the call blocks until it appears or the timeout expires"`
+		ExpectTimeoutMs int    `json:"expect_timeout_ms,omitempty" jsonschema:"timeout for 'expect' in milliseconds (default 5000, max 30000)"`
 	}) (*mcp.CallToolResult, any, error) {
 		a.mu.Lock()
 		connected := a.isConnected && a.port != nil
@@ -2826,20 +2990,152 @@ func (a *App) mcpNewServer() *mcp.Server {
 			return nil, map[string]any{"ok": false, "error": "serial port not connected"}, nil
 		}
 		payload := in.Data
-		appendNL := in.AppendNewline == nil || *in.AppendNewline // default true
-		if appendNL && !strings.HasSuffix(payload, "\n") {
-			payload += "\n"
+		switch in.Newline {
+		case "\r", "\n", "\r\n":
+			if !strings.HasSuffix(payload, in.Newline) {
+				payload += in.Newline
+			}
+		case "none", "":
+		default:
+			if !strings.HasSuffix(payload, "\n") {
+				payload += "\n"
+			}
 		}
 		if payload == "" {
 			return nil, map[string]any{"ok": false, "error": "empty payload"}, nil
 		}
+		// Wait watermark: start expecting from the current end of the ring
+		// BEFORE the tx is appended, so only device output that arrives after
+		// the send is matched.
+		a.apiMu.Lock()
+		since := a.rxSeq
+		a.apiMu.Unlock()
 		select {
 		case a.writeChan <- []byte(payload):
 		default:
 			return nil, map[string]any{"ok": false, "error": "write queue full"}, nil
 		}
 		a.apiAppend("tx", []byte(payload))
-		return nil, map[string]any{"ok": true, "sent": payload}, nil
+		result := map[string]any{"ok": true, "sent": payload}
+		if in.Expect != "" {
+			timeoutMs := in.ExpectTimeoutMs
+			if timeoutMs <= 0 || timeoutMs > 30000 {
+				timeoutMs = 5000
+			}
+			matches, next, timedOut := a.waitScan(ctx, since, in.Expect, time.Duration(timeoutMs)*time.Millisecond)
+			result["matched"] = matches
+			result["next"] = next
+			result["timed_out"] = timedOut
+		}
+		return nil, result, nil
+	})
+
+	// ---- serialzero_wait ----
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "serialzero_wait",
+		Description: "Block until a device output line containing 'pattern' (substring) arrives, then return the matched lines — the efficient way to monitor the device (no polling). 'since' (default: current end) is the seq watermark to start watching from. 'timeout_ms' (default 5000, max 30000): on expiry returns timed_out=true plus the current 'next' watermark — keep waiting by re-calling with since=next. Only device output (rx) is matched.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
+		Pattern   string `json:"pattern" jsonschema:"substring to watch for in device output"`
+		TimeoutMs int    `json:"timeout_ms,omitempty" jsonschema:"how long to wait in milliseconds (default 5000, max 30000)"`
+		Since     int64  `json:"since,omitempty" jsonschema:"seq watermark to start watching from; default is the current end of data"`
+	}) (*mcp.CallToolResult, any, error) {
+		if in.Pattern == "" {
+			return nil, map[string]any{"ok": false, "error": "empty pattern"}, nil
+		}
+		timeoutMs := in.TimeoutMs
+		if timeoutMs <= 0 || timeoutMs > 30000 {
+			timeoutMs = 5000
+		}
+		since := in.Since
+		if since <= 0 {
+			a.apiMu.Lock()
+			since = a.rxSeq
+			a.apiMu.Unlock()
+		}
+		matches, next, timedOut := a.waitScan(ctx, since, in.Pattern, time.Duration(timeoutMs)*time.Millisecond)
+		return nil, map[string]any{
+			"matched": matches, "next": next, "timed_out": timedOut,
+			"connected": a.isConnected,
+		}, nil
+	})
+
+	// ---- serialzero_grep ----
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "serialzero_grep",
+		Description: "Search the on-disk session log (the complete, lossless record of this session — device output plus everything sent, '>>> ' marks sent lines) for a substring. Use this to review history before your reads began, or after serialzero_read reports truncated=true (ring buffer wrapped). 'last_n_lines' (default 2000) bounds the scan to the tail of the log; 'context' adds surrounding lines. Returns matching lines with line numbers. Read-only.",
+	}, func(_ context.Context, _ *mcp.CallToolRequest, in struct {
+		Pattern     string `json:"pattern" jsonschema:"substring to search for in the session log"`
+		LastNLines  int    `json:"last_n_lines,omitempty" jsonschema:"only scan the last N lines of the log (default 2000)"`
+		Context     int    `json:"context,omitempty" jsonschema:"number of context lines around each match (default 0, max 5)"`
+	}) (*mcp.CallToolResult, any, error) {
+		if in.Pattern == "" {
+			return nil, map[string]any{"ok": false, "error": "empty pattern"}, nil
+		}
+		lastN := in.LastNLines
+		if lastN <= 0 {
+			lastN = 2000
+		}
+		ctxLines := in.Context
+		if ctxLines < 0 {
+			ctxLines = 0
+		}
+		if ctxLines > 5 {
+			ctxLines = 5
+		}
+		a.mu.Lock()
+		logPath := ""
+		if a.sessionLog != nil {
+			logPath = a.sessionLog.path
+		}
+		a.mu.Unlock()
+		if logPath == "" {
+			return nil, map[string]any{"ok": false, "error": "no session log (not connected?)"}, nil
+		}
+		matches, scanned := grepSessionLog(logPath, in.Pattern, lastN, ctxLines)
+		return nil, map[string]any{
+			"ok": true, "log": logPath, "matches": matches,
+			"scanned_lines": scanned, "note": "line numbers are relative to the scanned tail",
+		}, nil
+	})
+
+	// ---- serialzero_connect ----
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "serialzero_connect",
+		Description: "Open (or re-open) the serial port: use it after a disconnect to self-recover, or to switch port/baud. Omitted parameters keep their current values. Updates the UI connection state. Call serialzero_scan first to find the port name.",
+	}, func(_ context.Context, _ *mcp.CallToolRequest, in struct {
+		Port     string `json:"port,omitempty" jsonschema:"COM port name, e.g. COM3 (empty keeps current)"`
+		Baud     int    `json:"baud,omitempty" jsonschema:"baud rate (0 keeps current)"`
+		Databits int    `json:"databits,omitempty" jsonschema:"data bits 5-8 (0 keeps current)"`
+		Stopbits int    `json:"stopbits,omitempty" jsonschema:"stop bits 1 or 2 (0 keeps current)"`
+		Parity   string `json:"parity,omitempty" jsonschema:"N/E/O/M (empty keeps current)"`
+	}) (*mcp.CallToolResult, any, error) {
+		if a.isConnected {
+			return nil, map[string]any{"ok": false, "error": "already connected — disconnect first, or just use it"}, nil
+		}
+		if a.isReconnecting {
+			a.stopReconnectWatch()
+		}
+		if in.Port != "" {
+			a.config.Serial.Port = in.Port
+		}
+		if in.Baud > 0 {
+			a.config.Serial.Baud = in.Baud
+		}
+		if in.Databits >= 5 && in.Databits <= 8 {
+			a.config.Serial.Databits = in.Databits
+		}
+		if in.Stopbits == 1 || in.Stopbits == 2 {
+			a.config.Serial.Stopbits = in.Stopbits
+		}
+		if in.Parity == "N" || in.Parity == "E" || in.Parity == "O" || in.Parity == "M" {
+			a.config.Serial.Parity = in.Parity
+		}
+		if err := a.connectCore(); err != nil {
+			return nil, map[string]any{"ok": false, "error": err.Error()}, nil
+		}
+		a.broadcast(map[string]interface{}{"type": "status", "message": fmt.Sprintf("Serial port %s connected (agent)", a.config.Serial.Port)})
+		a.broadcast(map[string]interface{}{"type": "config", "config": a.config, "connected": a.isConnected, "mode": a.dataMode})
+		return nil, map[string]any{"ok": true, "port": a.config.Serial.Port, "baud": a.config.Serial.Baud}, nil
 	})
 
 	// ---- serialzero_scan ----
@@ -2861,6 +3157,65 @@ func (a *App) mcpNewServer() *mcp.Server {
 			sort.Strings(ports)
 		}
 		return nil, map[string]any{"ports": ports}, nil
+	})
+
+	// ---- serialzero_script ----
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "serialzero_script",
+		Description: "Run, stop, or list Lua automation scripts (long-running loops, stress tests, scripted dump sequences — they keep running in the background without consuming your turns). action=list returns available scripts; action=run starts one (async — it returns immediately; poll with action=status or serialzero_read); action=status returns whether a script is running plus the last script console lines; action=stop stops it. Scripts live in ./scripts/ on the app's machine; script output goes to the script console and log lines can be read via status.",
+	}, func(_ context.Context, _ *mcp.CallToolRequest, in struct {
+		Action string `json:"action" jsonschema:"one of: list, run, stop, status"`
+		Script string `json:"script,omitempty" jsonschema:"script filename for action=run, e.g. dump_max98388.lua"`
+	}) (*mcp.CallToolResult, any, error) {
+		switch in.Action {
+		case "list":
+			var scripts []string
+			files, err := os.ReadDir("./scripts")
+			if err == nil {
+				for _, f := range files {
+					if !f.IsDir() && strings.HasSuffix(f.Name(), ".lua") {
+						scripts = append(scripts, f.Name())
+					}
+				}
+			}
+			return nil, map[string]any{"scripts": scripts, "note": "scripts run in the background; use action=status to check progress"}, nil
+		case "run":
+			if in.Script == "" {
+				return nil, map[string]any{"ok": false, "error": "missing script filename"}, nil
+			}
+			if !strings.HasSuffix(in.Script, ".lua") || strings.ContainsAny(in.Script, "\\/:") || strings.Contains(in.Script, "..") {
+				return nil, map[string]any{"ok": false, "error": "invalid script name — use a bare filename like dump_max98388.lua (list them with action=list)"}, nil
+			}
+			if _, err := os.Stat(filepath.Join("./scripts", in.Script)); err != nil {
+				return nil, map[string]any{"ok": false, "error": "script not found — list with action=list"}, nil
+			}
+			if a.scriptEngine == nil {
+				a.scriptEngine = a.NewScriptEngine()
+			}
+			a.scriptEngine.Run(in.Script)
+			return nil, map[string]any{"ok": true, "note": "script started in the background; poll with action=status"}, nil
+		case "stop":
+			if a.scriptEngine != nil {
+				a.scriptEngine.Stop()
+			}
+			return nil, map[string]any{"ok": true}, nil
+		case "status":
+			running, name := false, ""
+			if a.scriptEngine != nil {
+				a.scriptEngine.mu.Lock()
+				running = a.scriptEngine.isRunning
+				a.scriptEngine.mu.Unlock()
+			}
+			if running {
+				name = a.scriptEngine.currentScript
+			}
+			a.scriptLogMu.Lock()
+			log := append([]string(nil), a.scriptLogRing...)
+			a.scriptLogMu.Unlock()
+			return nil, map[string]any{"running": running, "script": name, "recent_log": log}, nil
+		default:
+			return nil, map[string]any{"ok": false, "error": "unknown action — use list, run, stop, or status"}, nil
+		}
 	})
 
 	// ---- serialzero_clear ----
