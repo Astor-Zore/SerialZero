@@ -7,3 +7,4 @@ serialzero_new*
 # (uncomment the next line to also ignore new scripts)
 # scripts/*
 graphify-out/
+config.toml
