@@ -2976,10 +2976,10 @@ func (a *App) mcpNewServer() *mcp.Server {
 	// ---- serialzero_send ----
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "serialzero_send",
-		Description: "Send data to the serial device, optionally waiting for the response in the same call. 'newline' controls the line ending appended: \"\r\" (recommended for embedded shells like Zephyr), \"\n\" (default), \"\r\n\", or \"none\". 'expect' (substring) makes the call block until a device line containing it arrives (or expect_timeout_ms, default 5000, elapses) — the matched lines are returned, so one call = send + receive. Without 'expect', call serialzero_read afterwards to see the response.",
+		Description: "Send a command/data to the serial device, optionally waiting for the response in the same call. IMPORTANT line endings: most embedded device shells (Zephyr, MCU firmware, ...) execute on CARRIAGE RETURN — pass newline=\"\r\" for commands, otherwise the command sits on the line unexecuted and produces no output. newline=\"\n\" (default, for Linux-style shells), \"\r\n\", or \"none\" (raw data, you control every byte). Best practice: pair newline=\"\r\" with 'expect' — e.g. send(data=\"uptime\", newline=\"\r\", expect=\"uptime\") executes the command and returns its output in one call. Without 'expect', call serialzero_read afterwards.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
-		Data            string `json:"data" jsonschema:"text to send to the device"`
-		Newline         string `json:"newline,omitempty" jsonschema:"line ending to append: \"\r\", \"\n\" (default), \"\r\n\", or \"none\""`
+		Data            string `json:"data" jsonschema:"text/command to send to the device"`
+		Newline         string `json:"newline,omitempty" jsonschema:"line ending to append: \"\r\" for embedded shells (commands need CR to execute), \"\n\" (default, Linux-style), \"\r\n\", or \"none\" for raw data"`
 		Expect          string `json:"expect,omitempty" jsonschema:"optional substring to wait for in the device response; the call blocks until it appears or the timeout expires"`
 		ExpectTimeoutMs int    `json:"expect_timeout_ms,omitempty" jsonschema:"timeout for 'expect' in milliseconds (default 5000, max 30000)"`
 	}) (*mcp.CallToolResult, any, error) {
