@@ -2976,10 +2976,10 @@ func (a *App) mcpNewServer() *mcp.Server {
 	// ---- serialzero_send ----
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "serialzero_send",
-		Description: "Send a command/data to the serial device, optionally waiting for the response in the same call. IMPORTANT line endings: most embedded device shells (Zephyr, MCU firmware, ...) execute on CARRIAGE RETURN — pass newline=\"\r\" for commands, otherwise the command sits on the line unexecuted and produces no output. newline=\"\n\" (default, for Linux-style shells), \"\r\n\", or \"none\" (raw data, you control every byte). Best practice: pair newline=\"\r\" with 'expect' — e.g. send(data=\"uptime\", newline=\"\r\", expect=\"uptime\") executes the command and returns its output in one call. Without 'expect', call serialzero_read afterwards.",
+		Description: "Send a command/data to the serial device, optionally waiting for the response in the same call. IMPORTANT line endings: most embedded device shells (Zephyr, MCU firmware, ...) execute on CARRIAGE RETURN — the default appends CRLF (\"\r\n\") which works for embedded shells (the CR executes the command) and for line-based console logs. If the device is a strict Linux-style shell, pass newline=\"\n\"; for raw byte data pass newline=\"none\". Rarely needed: newline=\"\r\" alone. Best practice: pair with 'expect' — e.g. send(data=\"uptime\", expect=\"uptime\") executes the command and returns its output in one call. Without 'expect', call serialzero_read afterwards.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
 		Data            string `json:"data" jsonschema:"text/command to send to the device"`
-		Newline         string `json:"newline,omitempty" jsonschema:"line ending to append: \"\r\" for embedded shells (commands need CR to execute), \"\n\" (default, Linux-style), \"\r\n\", or \"none\" for raw data"`
+		Newline         string `json:"newline,omitempty" jsonschema:"line ending to append; default CRLF (\"\r\n\" — works for embedded shells and console logs); \"\n\" for Linux-style shells, \"\r\" for CR-only shells, \"none\" for raw data"`
 		Expect          string `json:"expect,omitempty" jsonschema:"optional substring to wait for in the device response; the call blocks until it appears or the timeout expires"`
 		ExpectTimeoutMs int    `json:"expect_timeout_ms,omitempty" jsonschema:"timeout for 'expect' in milliseconds (default 5000, max 30000)"`
 	}) (*mcp.CallToolResult, any, error) {
@@ -2995,10 +2995,11 @@ func (a *App) mcpNewServer() *mcp.Server {
 			if !strings.HasSuffix(payload, in.Newline) {
 				payload += in.Newline
 			}
-		case "none", "":
-		default:
-			if !strings.HasSuffix(payload, "\n") {
-				payload += "\n"
+		case "none":
+		default: // default and "": CRLF — safe for embedded shells (the CR
+			// executes the command) and for line-log style console output.
+			if !strings.HasSuffix(payload, "\r\n") && !strings.HasSuffix(payload, "\r") && !strings.HasSuffix(payload, "\n") {
+				payload += "\r\n"
 			}
 		}
 		if payload == "" {
