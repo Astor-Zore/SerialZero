@@ -1042,7 +1042,7 @@ function openPalette() {
     const inp = document.getElementById('cmdk-input');
     inp.value = ''; renderPalette(); inp.focus();
 }
-function closePalette() { const p = document.getElementById('cmdk'); if (p) p.style.display = 'none'; }
+function closePalette() { const p = document.getElementById('cmdk'); if (p) p.style.display = 'none'; if (shellEnabled && term) term.focus(); }
 function renderPalette() {
     const q = (document.getElementById('cmdk-input').value || '').toLowerCase();
     const list = document.getElementById('cmdk-list');
@@ -1161,7 +1161,7 @@ function updateTimestampStatus(enabled) { timestampEnabled = enabled; document.g
 function updateShellStatus(enabled) { shellEnabled = enabled; document.getElementById('shell-on').checked = enabled; document.getElementById('shell-off').checked = !enabled; }
 function showPortSelection(ports) { const modalBody = document.getElementById('modal-body'); if (ports.length === 0) { modalBody.innerHTML = `<p>No available ports.</p>`; return; } modalBody.innerHTML = `<h3>Select Port</h3><div class="port-list"></div>`; const list = modalBody.querySelector('.port-list'); ports.forEach(port => { const btn = document.createElement('button'); btn.className = 'tool-btn'; btn.style.margin = '5px'; btn.textContent = port; btn.onclick = () => { document.getElementById('port-input').value = port; updatePortInfo(port, document.getElementById('baud-input').value); saveConfigSilently(); closeModal(); }; list.appendChild(btn); }); }
 function showPortSelectionError(msg) { document.getElementById('modal-body').innerHTML = `<p style="color:red;">Error: ${msg}</p>`; }
-function closeModal() { document.getElementById('modal').style.display = 'none'; const mc = document.getElementById('modal-content'); if (mc) mc.classList.remove('wide', 'ai-modal'); }
+function closeModal() { document.getElementById('modal').style.display = 'none'; const mc = document.getElementById('modal-content'); if (mc) mc.classList.remove('wide', 'ai-modal'); if (shellEnabled && term) term.focus(); }
 
 async function showExportDialog(content, defaultName) {
     // content === null means: export the backend session log file (zero-copy).
@@ -1439,6 +1439,7 @@ function aiAgentModal() {
     const curlCmd = `curl -H "Authorization: Bearer ${aiApiKey}" localhost:${port}/api/status`;
     // URL must come BEFORE --header: --header is variadic and would swallow the URL.
     const mcpCmd = `claude mcp add --transport http serialzero http://localhost:${port}/mcp --header "Authorization: Bearer ${aiApiKey}"`;
+    const piCmd = `pi mcp add serialzero --url http://localhost:${port}/mcp --header 'Authorization: Bearer ${aiApiKey}'`;
     body.innerHTML = `
         <h3>AI &amp; Agent API</h3>
         <div class="ai-form">
@@ -1458,6 +1459,11 @@ function aiAgentModal() {
                 <span class="ai-label">Claude Code</span>
                 <button class="tool-btn" id="ai-mcp-copy-btn">Copy</button>
                 <code class="ai-code">${mcpCmd}</code>
+            </div>
+            <div class="ai-row ai-row-cmd">
+                <span class="ai-label">Pi Agent</span>
+                <button class="tool-btn" id="ai-pi-copy-btn">Copy</button>
+                <code class="ai-code">${piCmd}</code>
             </div>
             <div class="ai-docs">
                 <div class="ai-docs-title">Try saying (to your AI)</div>
@@ -1488,6 +1494,7 @@ function aiAgentModal() {
     document.getElementById('ai-key').onclick = () => { if (aiApiKey) copy(aiApiKey, 'API key'); };
     document.getElementById('ai-curl-copy-btn').onclick = () => copy(curlCmd, 'curl command');
     document.getElementById('ai-mcp-copy-btn').onclick = () => copy(mcpCmd, 'MCP install command');
+    document.getElementById('ai-pi-copy-btn').onclick = () => copy(piCmd, 'Pi Agent install command');
     document.getElementById('ai-close-btn').onclick = closeModal;
     document.getElementById('ai-rotate-btn').onclick = () => {
         if (!confirm('Generate a new API key? The old key stops working immediately (connected agents get 401).')) return;
