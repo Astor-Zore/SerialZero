@@ -1,2 +1,8 @@
-
 logs/
+config_*.toml
+*.log
+serialzero_new.exe
+serialzero_new*
+# local-only scripts: keep tracking existing ones, ignore new additions
+# (uncomment the next line to also ignore new scripts)
+# scripts/*
