@@ -1440,7 +1440,9 @@ func (a *App) scriptLogBroadcast(msg string) {
 // arrive in one result.
 // mcpSendOne sends one payload (with the serialzero_send semantics) and,
 // if expect != "", waits for it. Shared by serialzero_send and send_batch.
-func (a *App) mcpSendOne(ctx context.Context, data, newline, expect string, expectTimeoutMs int) (map[string]any, bool) {
+// notify broadcasts an "agent is sending" toast to the UI so the human
+// sees agent activity (batch calls notify once for the whole batch instead).
+func (a *App) mcpSendOne(ctx context.Context, data, newline, expect string, expectTimeoutMs int, notify bool) (map[string]any, bool) {
 	a.mu.Lock()
 	connected := a.isConnected && a.port != nil
 	a.mu.Unlock()
@@ -1473,6 +1475,21 @@ func (a *App) mcpSendOne(ctx context.Context, data, newline, expect string, expe
 		return map[string]any{"ok": false, "error": "write queue full"}, false
 	}
 	a.apiAppend("tx", []byte(payload))
+	// Mirror the tx into the session log with an agent marker so grep
+	// history shows who sent what ('>>>' = human/UI sends, '>>agent>' = MCP).
+	if a.sessionLog != nil {
+		a.sessionLog.Write(">>agent> " + logStripRegex.ReplaceAllString(strings.TrimRight(payload, "\r\n"), "") + "\n")
+	}
+	if notify {
+		preview := strings.TrimRight(payload, "\r\n")
+		if i := strings.IndexByte(preview, '\n'); i >= 0 {
+			preview = preview[:i]
+		}
+		if len(preview) > 60 {
+			preview = preview[:57] + "..."
+		}
+		a.broadcast(map[string]interface{}{"type": "status", "message": "🤖 agent send: " + preview})
+	}
 	result := map[string]any{"ok": true, "sent": payload}
 	if expect != "" {
 		if expectTimeoutMs <= 0 || expectTimeoutMs > 30000 {
@@ -1553,7 +1570,7 @@ func extractLinesWith(text, pattern string) []string {
 // substring, returning matching lines (with context) and the number of
 // lines scanned. Line numbers in the result are 1-based within the scanned
 // tail. Read-only; the log writer keeps flushing to disk.
-func grepSessionLog(path, pattern string, lastN, ctxLines int) ([]map[string]any, int) {
+func grepSessionLog(path, pattern string, lastN, ctxLines, fromLine int) ([]map[string]any, int) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, 0
@@ -1574,6 +1591,12 @@ func grepSessionLog(path, pattern string, lastN, ctxLines int) ([]map[string]any
 	lines := strings.Split(strings.TrimRight(string(buf), "\n"), "\n")
 	if len(lines) > lastN {
 		lines = lines[len(lines)-lastN:]
+	}
+	if fromLine > 0 {
+		if fromLine >= len(lines) {
+			return nil, len(lines) // nothing new since that line
+		}
+		lines = lines[fromLine:]
 	}
 	var out []map[string]any
 	for i, l := range lines {
@@ -3071,7 +3094,7 @@ func (a *App) mcpNewServer() *mcp.Server {
 		if newline == "" && in.AppendNewline != nil {
 			newline = map[bool]string{true: "", false: "none"}[*in.AppendNewline]
 		}
-		result, _ := a.mcpSendOne(ctx, in.Data, newline, in.Expect, in.ExpectTimeoutMs)
+		result, _ := a.mcpSendOne(ctx, in.Data, newline, in.Expect, in.ExpectTimeoutMs, true)
 		return nil, result, nil
 	})
 
@@ -3105,7 +3128,7 @@ func (a *App) mcpNewServer() *mcp.Server {
 				results = append(results, itemResult{Data: it.Data, Note: "skipped (earlier item failed)"})
 				continue
 			}
-			sendRes, _ := a.mcpSendOne(ctx, it.Data, it.Newline, it.Expect, it.ExpectTimeoutMs)
+			sendRes, _ := a.mcpSendOne(ctx, it.Data, it.Newline, it.Expect, it.ExpectTimeoutMs, false)
 			r := itemResult{Data: it.Data, Sent: sendRes["ok"] == true}
 			if m, ok := sendRes["matched"]; ok {
 				r.Matched, _ = m.([]string)
@@ -3122,6 +3145,7 @@ func (a *App) mcpNewServer() *mcp.Server {
 			results = append(results, r)
 		}
 		ok := !skipped
+		a.broadcast(map[string]interface{}{"type": "status", "message": fmt.Sprintf("🤖 agent batch: %d commands, %s", len(in.Items), map[bool]string{true: "all sent", false: "stopped early (see results)"}[ok])})
 		return nil, map[string]any{"ok": ok, "results": results,
 			"note": "items after the first failure are skipped; re-run from there, or drop expects if you just want fire-and-forget"}, nil
 	})
@@ -3158,11 +3182,12 @@ func (a *App) mcpNewServer() *mcp.Server {
 	// ---- serialzero_grep ----
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "serialzero_grep",
-		Description: "Search the on-disk session log (the complete, lossless record of this session — device output plus everything sent, '>>> ' marks sent lines) for a substring. Use this to review history before your reads began, or after serialzero_read reports truncated=true (ring buffer wrapped). 'last_n_lines' (default 2000) bounds the scan to the tail of the log; 'context' adds surrounding lines. Returns matching lines with line numbers. Read-only.",
+		Description: "Search the on-disk session log (the complete, lossless record of this session — device output plus everything sent, '>>>' marks lines sent from the UI, '>>agent>' marks lines sent by the agent) for a substring. Use this to review history before your reads began, or after serialzero_read reports truncated=true (ring buffer wrapped). 'last_n_lines' (default 2000) bounds the scan to the tail of the log; 'context' adds surrounding lines. 'from_line' enables incremental grepping: pass the 'next_line' returned by the previous grep to only scan lines added since then (pair with clear's log rotation for clean epochs). Returns matching lines with line numbers and 'next_line' (total scanned lines — pass it back as from_line next time). Read-only.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in struct {
 		Pattern     string `json:"pattern" jsonschema:"substring to search for in the session log"`
 		LastNLines  int    `json:"last_n_lines,omitempty" jsonschema:"only scan the last N lines of the log (default 2000)"`
 		Context     int    `json:"context,omitempty" jsonschema:"number of context lines around each match (default 0, max 5)"`
+		FromLine    int    `json:"from_line,omitempty" jsonschema:"incremental mode: the 'next_line' from the previous grep — only scan lines after it"`
 	}) (*mcp.CallToolResult, any, error) {
 		if in.Pattern == "" {
 			return nil, map[string]any{"ok": false, "error": "empty pattern"}, nil
@@ -3187,10 +3212,12 @@ func (a *App) mcpNewServer() *mcp.Server {
 		if logPath == "" {
 			return nil, map[string]any{"ok": false, "error": "no session log (not connected?)"}, nil
 		}
-		matches, scanned := grepSessionLog(logPath, in.Pattern, lastN, ctxLines)
+		matches, scanned := grepSessionLog(logPath, in.Pattern, lastN, ctxLines, in.FromLine)
+		nextLine := in.FromLine + scanned
 		return nil, map[string]any{
 			"ok": true, "log": logPath, "matches": matches,
-			"scanned_lines": scanned, "note": "line numbers are relative to the scanned tail",
+			"scanned_lines": scanned, "next_line": nextLine,
+			"note": "pass next_line back as from_line to grep only newer lines; line numbers are relative to the scanned tail",
 		}, nil
 	})
 
