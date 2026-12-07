@@ -104,6 +104,7 @@ type Config struct {
 	Theme Theme `toml:"theme"`
 	QuickCommands []QuickCommand `toml:"quick_commands"`
 	APIKey string `toml:"api_key"` // agent REST API bearer token; generated on first run
+	McpPort int `toml:"mcp_port"`  // FIXED port for the agent endpoints (/mcp + /api); 0 = default 8765, -1 = disabled
 }
 
 // QuickCommand is a user-defined one-click send button (persisted in config).
@@ -758,6 +759,7 @@ func main() {
 
 	app.loadConfig(baseConfigFile)
 	go app.runWebServer()
+	go app.runAgentServer()
 	go func() {
 		systray.Run(func() {
 			systray.SetIcon(iconData)
@@ -951,6 +953,61 @@ func main() {
 	w.Run()
 	cancel()
 	os.Exit(0)
+}
+
+// runAgentServer serves ONLY the agent endpoints (/mcp + /api) on a FIXED
+// port (default 8765), decoupled from the UI port. The UI port drifts across
+// instances (findAvailablePort), which made agent registrations go stale;
+// the agent port is stable so `claude mcp add` survives restarts. The first
+// instance to start owns it; later instances log a hint and skip (their
+// per-instance /mcp + /api on the UI port still work).
+func (a *App) runAgentServer() {
+	a.mu.Lock()
+	mcpPort := a.config.McpPort
+	a.mu.Unlock()
+	if mcpPort == -1 {
+		return
+	}
+	if mcpPort == 0 {
+		mcpPort = 8765
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", mcpPort))
+	if err != nil {
+		log.Printf("AgentServer: fixed port %d unavailable (%v) — another SerialZero owns it; agents should use the running instance", mcpPort, err)
+		return
+	}
+	gin.SetMode(gin.ReleaseMode)
+	r := gin.New()
+	r.Use(gin.Recovery())
+	api := r.Group("/api")
+	api.Use(func(c *gin.Context) {
+		if !a.apiAuth(c) {
+			c.Header("WWW-Authenticate", "Bearer")
+			c.JSON(401, gin.H{"error": "invalid or missing API key (Authorization: Bearer <key> from config.toml)"})
+			c.Abort()
+			return
+		}
+		c.Next()
+	})
+	api.GET("/status", a.handleApiStatus)
+	api.GET("/data", a.handleApiData)
+	api.POST("/send", a.handleApiSend)
+	api.GET("/scan", a.handleApiScan)
+	api.POST("/clear", a.handleApiClear)
+	mcpHandler := a.mcpHTTPHandler()
+	r.Any("/mcp", func(c *gin.Context) {
+		if !a.apiAuth(c) {
+			c.Header("WWW-Authenticate", "Bearer")
+			c.JSON(401, gin.H{"error": "invalid or missing API key (Authorization: Bearer <key> from config.toml)"})
+			return
+		}
+		mcpHandler.ServeHTTP(c.Writer, c.Request)
+	})
+	srv := &http.Server{Handler: r}
+	log.Printf("AgentServer: /mcp and /api on http://127.0.0.1:%d (fixed port; stable across restarts)", mcpPort)
+	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+		log.Printf("AgentServer stopped: %v", err)
+	}
 }
 
 func (a *App) runWebServer() {

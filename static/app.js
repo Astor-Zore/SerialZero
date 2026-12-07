@@ -1427,21 +1427,31 @@ class LogFileView {
 // clipboard to defeat shoulder-surfing.
 
 let aiApiKey = '';
+let aiAgentPort = 8765;
 
 function aiAgentInit(config) {
     aiApiKey = (config && config.APIKey) ? config.APIKey : '';
+    // Fixed agent port (default 8765): stable across restarts and instances,
+    // unlike the UI port — prefer it in the install commands.
+    let mp = (config && config.McpPort) ? config.McpPort : 0;
+    aiAgentPort = (mp === -1) ? null : (mp || 8765);
 }
 
 function aiAgentModal() {
     const body = document.getElementById('modal-body');
-    const port = window.location.port;
+    const port = aiAgentPort || window.location.port;
+    const uiPort = window.location.port;
     const masked = aiApiKey ? aiApiKey.slice(0, 4) + '…' + aiApiKey.slice(-4) : '—';
     const curlCmd = `curl -H "Authorization: Bearer ${aiApiKey}" localhost:${port}/api/status`;
     // URL must come BEFORE --header: --header is variadic and would swallow the URL.
     const mcpCmd = `claude mcp add --transport http serialzero http://localhost:${port}/mcp --header "Authorization: Bearer ${aiApiKey}"`;
     const piCmd = `pi mcp add serialzero --url http://localhost:${port}/mcp --header 'Authorization=Bearer ${aiApiKey}'`;
+    const portNote = (port !== uiPort)
+        ? `<div class="ai-note">Endpoint on the <b>fixed port ${port}</b> — stable across restarts (add it once, it keeps working).</div>`
+        : '';
     body.innerHTML = `
         <h3>AI &amp; Agent API</h3>
+        ${portNote}
         <div class="ai-form">
             <div class="ai-row ai-row-head"><span class="sb-dot ok"></span><span class="ai-label">REST API live on <code>localhost:${port}/api</code></span></div>
             <div class="ai-row">
