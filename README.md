@@ -4,6 +4,8 @@
 
 [![GitHub](https://img.shields.io/github/stars/Astor-Zore/SerialZero?style=social)](https://github.com/Astor-Zore/SerialZero)
 
+**[English](README.md) · [中文](README.zh-CN.md)**
+
 ---
 
 ## Overview
@@ -28,14 +30,6 @@ SerialZero pairs a single-file Go backend with an embedded web frontend, deliver
 | **Multi-instance** | Run several SerialZero windows on different ports |
 | **AI & Agent API** | REST + MCP — let an AI agent read your serial port and send commands |
 
-## Screenshots
-
-<p align="center">
-  <a href="https://github.com/Astor-Zore/SerialZero/blob/master/pictures/ansi.png"><img src="https://github.com/Astor-Zore/SerialZero/blob/master/pictures/ansi.png" width="430" alt="Shell mode"></a>
-  <a href="https://github.com/Astor-Zore/SerialZero/blob/master/pictures/highlight.png"><img src="https://github.com/Astor-Zore/SerialZero/blob/master/pictures/highlight.png" width="430" alt="RAW mode with highlighting"></a>
-</p>
-<p align="center"><sub>Shell mode (left) · RAW mode with custom highlights (right)</sub></p>
-
 ## AI & Automation
 
 SerialZero exposes the serial port to AI agents over localhost — no cloud, no plugins, just one server inside the app.
@@ -53,10 +47,10 @@ Once connected, an agent sees the same stream you do in the terminal: every rece
 
 ### Give it to Claude Code (one line)
 
-In the app: `Ctrl+K` → **"AI & Agent: API access"** — copy the ready-made install command, paste it into a terminal, done. It looks like:
+In the app: `Ctrl+K` → **"AI & Agent: API access"** — copy the ready-made install command, paste it into a terminal, done. The agent endpoints live on a **fixed port (8765 by default)**, so the registration survives restarts and multi-instance runs:
 
 ```bash
-claude mcp add --transport http serialzero http://localhost:8080/mcp \
+claude mcp add --transport http serialzero http://localhost:8765/mcp \
   --header "Authorization: Bearer <your-api-key>"
 ```
 
@@ -66,49 +60,62 @@ The key is auto-generated on first run (one per install, stored in `config.toml`
 
 ```bash
 # status — where's my watermark?
-curl -H "Authorization: Bearer <key>" localhost:8080/api/status
+curl -H "Authorization: Bearer <key>" localhost:8765/api/status
 
 # incremental read — poll with `next` from the previous response
-curl -H "Authorization: Bearer <key>" "localhost:8080/api/data?since=0"
+curl -H "Authorization: Bearer <key>" "localhost:8765/api/data?since=0"
 
 # send to the device
 curl -X POST -H "Authorization: Bearer <key>" -H "Content-Type: application/json" \
-     -d '{"data":"uptime","suffix":"\n"}' localhost:8080/api/send
+     -d '{"data":"uptime"}' localhost:8765/api/send
 
 # list COM ports
-curl -H "Authorization: Bearer <key>" localhost:8080/api/scan
+curl -H "Authorization: Bearer <key>" localhost:8765/api/scan
 
 # clear the buffer — reads start fresh afterwards
-curl -X POST -H "Authorization: Bearer <key>" localhost:8080/api/clear
+curl -X POST -H "Authorization: Bearer <key>" localhost:8765/api/clear
 ```
 
 Claude Desktop / other MCP clients: add the same URL + `Authorization` header to your `mcpServers` config.
 
 ### What the agent gets
 
-Five MCP tools (or their REST equivalents): `serialzero_status` · `serialzero_read` · `serialzero_send` · `serialzero_scan` · `serialzero_clear`. Each tool's description teaches the agent the incremental protocol — agents need no extra docs. `serialzero_clear` resets the buffer so the agent can start watching the device afresh (`since=0` then returns only new data).
+Ten MCP tools (or their REST equivalents):
+
+- `serialzero_status` — connection state, sequence watermark, device idle time
+- `serialzero_read` — incremental read with ANSI stripping and substring filtering
+- `serialzero_send` — send + wait-for-response in one call (`expect`)
+- `serialzero_send_batch` — up to 20 commands per call, each with its own expect
+- `serialzero_wait` — block until a pattern appears in device output
+- `serialzero_grep` — search the full session log with incremental watermark
+- `serialzero_scan` — list available COM ports
+- `serialzero_connect` — open/re-open the port (agent self-recovery)
+- `serialzero_script` — run/stop Lua automation scripts in the background
+- `serialzero_clear` — reset the buffer (and rotate the log) for a fresh test epoch
+
+Each tool's description teaches the agent the protocol — agents need no extra docs.
 
 ### Try saying (to your AI)
 
 Once installed, just talk:
 
-- **"看看串口设备现在在输出什么"** — the agent reads the stream and summarizes it
-- **"发 uptime 给设备，告诉我它回了什么"** — send + read-back in one turn
-- **"监控串口，出现 error 就告诉我"** — the agent watches while you work
+- **"What is the device printing right now?"** — the agent reads the stream and summarizes it
+- **"Send uptime and tell me what it replies"** — send + read-back in one turn
+- **"Watch the serial port and tell me when you see an error"** — the agent watches while you work
 
-The terminal window stays yours; the agent simply reads and writes the same port from the side.
+The terminal window stays yours; the agent simply reads and writes the same port from the side. Every agent send pops a toast in the UI and is mirrored to the session log with an `>>agent>` marker, so you always see what the agent is doing.
 
 ### End-to-end example
 
 ```text
-You:    看看设备在输出什么
+You:    what is the device printing?
 Agent:  [serialzero_status]  → connected, COM58, rx_seq=234
         [serialzero_read since=234]
         → device heartbeat: battery 100% (4.48V), temp 27.7°C …
         → one <err> level line in the last minute: [BT] link timeout
 
-You:    发个 uptime 看看
-Agent:  [serialzero_send "uptime"] [serialzero_read]
+You:    send uptime
+Agent:  [serialzero_send "uptime" expect="uptime"]
         → up 2 days, 3 users, load 0.12 0.10 0.09
 ```
 
@@ -155,6 +162,9 @@ shell = true
 
 [highlight]
 groups = ["error:#ff0000", "warn:#ffa500", "ok:#00ff00"]
+
+api_key = "..."          # auto-generated; used by agents
+mcp_port = 8765          # fixed port for /mcp and /api
 ```
 
 ## Build
