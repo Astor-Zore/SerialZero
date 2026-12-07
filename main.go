@@ -1968,6 +1968,11 @@ func (a *App) handleSaveConfig(c *gin.Context) {
 	if newConfig.Highlight.Groups == nil { newConfig.Highlight.Groups = []string{"error:#ff0000", "warn:#ffa500", "ok:#00ff00"} }
 	if newConfig.Theme.Name == "" { newConfig.Theme.Name = "Default" }
 
+	// The UI form never posts these server-owned fields — carry them over
+	// instead of wiping them (wiping the API key here made every MCP call 401
+	// after any settings change, forcing users to re-register agents).
+	newConfig.APIKey = a.config.APIKey
+	newConfig.McpPort = a.config.McpPort
 	a.config = newConfig
 	file, err := os.Create(a.configFile)
 	if err != nil {
